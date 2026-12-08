@@ -25,7 +25,10 @@ def select_gIs_by_cycle(gI_files, time_range):
         is2c = json.load(fh)
     # start dates of cycles 1, 2, ... N
     cycle_start = np.array([datetime.datetime(*jj) for jj in is2c.values()])
-    date_range = [datetime.datetime(2018, 1, 1) + datetime.timedelta(days = (jj-2018)*365.25) for jj in time_range]
+    # dates (UTC) of the time range: time = 2018 + (days since 2018-01-01 + 0.5)/365.25
+    # (see read_ICESat2), so the half day is subtracted
+    date_range = [datetime.datetime(2018, 1, 1) + datetime.timedelta(days = (jj-2018)*365.25 - 0.5)
+                  for jj in time_range]
     # first and last cycles, inclusive: a date is in the cycle whose number is the
     # count of cycle starts on or before it (0 before cycle 1).  The calendar can
     # end before the data do: a date after its last start is in cycle N or later,

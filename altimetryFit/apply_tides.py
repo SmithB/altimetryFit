@@ -100,6 +100,10 @@ def apply_tides(D, xy0, W,
             return None
         if tide_mask.shape is None:
             return
+    elif tide_mask_data is not None:
+        tide_mask = tide_mask_data
+    else:
+        raise ValueError('apply_tides needs tide_mask_file or tide_mask_data')
     # find ice shelf points
     is_els = np.abs(tide_mask.interp(D.x, D.y) - tide_mask_shelf_val) < 0.5
     # need to assign the 'floating' field in case the SMB routines need it
@@ -120,8 +124,12 @@ def apply_tides(D, xy0, W,
             else:
                 dask_config = contextlib.nullcontext()
             with dask_config:
-                # D.time is years after Y2K + 2000 (see read_ICESat2), so the
-                # epoch must be 2000: an epoch of 2018 puts the tides 12 h late
+                # D.time is 2000 + (UTC calendar seconds since 2000-01-01, leap
+                # seconds not counted) / (365.25 days) for every sensor (see
+                # read_ICESat2, read_CS2_data, read_DEM_data), so the epoch is
+                # 2000 (an epoch of 2018 puts the tides 12 h late) and the
+                # standard is UTC ('GPS' subtracts the leap seconds since 2000,
+                # 5 s after 2016, and puts the tides that much early)
                 D.tide_ocean = np.array(
                     pyTMD.compute.tide_elevations(
                     D.x, D.y, (D.time-2000)*24*3600*365.25,
@@ -132,7 +140,7 @@ def apply_tides(D, xy0, W,
                     crs=crs,
                     type="drift",
                     epoch=(2000, 1, 1, 0, 0, 0),
-                    standard="GPS",
+                    standard="UTC",
                     method="linear",
                     extrapolate=extrapolate,
                     cutoff=cutoff,

@@ -12,8 +12,14 @@ Two sources are supported (keys of the index_files / GI_files dict):
     'CS2_archive': a CS2_proc GeoParquet archive (altimetryData format), given
         as {"root": ARCHIVE_ROOT, "region": "AA" or "Arctic"}, optionally with
         "sensors": a subset of ["CS2_POCA", "CS2_swath"] (default: both).
+
+time is the decimal year in the convention of read_ICESat2 and read_DEM_data:
+2000 + UTC calendar seconds since 2000-01-01 (leap seconds not counted) / (365.25
+days).  It is computed from delta_time when the data have it; the time field of older
+CS2_proc tiles (without delta_time) counts TAI seconds, and is converted.
 """
 
+import datetime
 import pointCollection as pc
 import numpy as np
 import json
@@ -28,7 +34,50 @@ from altimetryFit.sensors import radar_key
 POCA_FIELDS = ['x', 'y', 'time', 'h', 'power', 'coherence']
 SWATH_FIELDS = POCA_FIELDS + ['block_count', 'block_h_spread']
 # CS2_proc fields read when present (older CS2_proc output does not have them)
-OPTIONAL_FIELDS = ['abs_orbit']
+OPTIONAL_FIELDS = ['abs_orbit', 'delta_time']
+
+SECONDS_PER_YEAR = 24*3600*365.25
+# TAI - UTC (s) from each UTC date on (CS2 data begin in 2010)
+TAI_MINUS_UTC = (((1999, 1, 1), 32), ((2006, 1, 1), 33), ((2009, 1, 1), 34), ((2012, 7, 1), 35),
+                 ((2015, 7, 1), 36), ((2017, 1, 1), 37))
+# CS2 time_20_ku (TAI seconds since 2000-01-01T00:00:00 TAI) minus delta_time (GPS
+# seconds since 2018-01-01T00:00:00 UTC); see CS2_proc.process_L1
+TAI2000_MINUS_DELTA_TIME = 568080037.
+
+
+def time_from_TAI2000(tai_seconds):
+    '''
+    decimal year (see the module docstring) from TAI seconds since
+    2000-01-01T00:00:00 TAI (CS2 time_20_ku)
+    '''
+    tai_seconds = np.asarray(tai_seconds, dtype=float)
+    # TAI seconds since 2000 at the start of each TAI_MINUS_UTC entry
+    starts = np.array([(datetime.datetime(*date) - datetime.datetime(2000, 1, 1)).total_seconds() + dt
+                       for date, dt in TAI_MINUS_UTC])
+    dt = np.array([dt for _, dt in TAI_MINUS_UTC], dtype=float)
+    ii = np.maximum(np.searchsorted(starts, tai_seconds, side='right') - 1, 0)
+    return 2000. + (tai_seconds - dt[ii])/SECONDS_PER_YEAR
+
+
+def time_from_delta_time(delta_time):
+    '''
+    decimal year (see the module docstring) from delta_time; after 2016 this is
+    read_ICESat2's delta_time/(365.25 days) + 2018 + 0.5/365.25
+    '''
+    return time_from_TAI2000(np.asarray(delta_time, dtype=float) + TAI2000_MINUS_DELTA_TIME)
+
+
+def set_time(D):
+    '''
+    set D.time from delta_time if D has it; otherwise D.time is the time of older
+    CS2_proc output, 2000 + time_20_ku/(365.25 days), which is TAI - UTC (37 s since
+    2017) later, and is converted
+    '''
+    if 'delta_time' in D.fields:
+        D.time = time_from_delta_time(D.delta_time)
+    else:
+        D.time = time_from_TAI2000((np.asarray(D.time, dtype=float) - 2000.)*SECONDS_PER_YEAR)
+    return D
 
 # Archive sensors, their resolutions, and the reader keys they stand for
 ARCHIVE_SENSORS = {'CS2_POCA': ('native', 'POCA'), 'CS2_swath': ('reduced', 'swath')}
@@ -133,7 +182,8 @@ def query_geoIndex(xy0, W, index_files, fields):
     data from geoIndex files within the box of width W centered on xy0, or None
 
     The OPTIONAL_FIELDS are read if the first data file of an index has them
-    (requesting a field that the files lack discards the data).
+    (requesting a field that the files lack discards the data).  time is set by
+    set_time.
     '''
     if isinstance(index_files, str):
         index_files=glob.glob(index_files)
@@ -153,7 +203,7 @@ def query_geoIndex(xy0, W, index_files, fields):
             D += GI.get_data(Q, fields=these_fields)
         except TypeError:
             pass
-    D = [Di for Di in D if Di is not None]
+    D = [set_time(Di) for Di in D if Di is not None]
     if len(D) == 0:
         return None
     # keep the optional fields only if every index had them
@@ -164,17 +214,16 @@ def query_geoIndex(xy0, W, index_files, fields):
 def query_archive(xy0, W, archive, sensor, fields):
     '''
     data from a CS2_proc GeoParquet archive within the box of width W centered on xy0,
-    or None.  time is the decimal year, from delta_time as for ICESat-2 in read_ICESat2.
+    or None.  time is the decimal year, from delta_time (time_from_delta_time).
     '''
     from altimetryData.read import read_box
     resolution, _ = ARCHIVE_SENSORS[sensor]
-    columns = [f for f in fields if f not in ('x', 'y', 'time')] + ['delta_time'] + OPTIONAL_FIELDS
+    columns = [f for f in fields if f not in ('x', 'y', 'time')] + OPTIONAL_FIELDS
     bds = [xy0[0]+W['x']*np.array([-1/2, 1/2]), xy0[1]+W['y']*np.array([-1/2, 1/2])]
     D = read_box(archive['root'], [sensor], resolution, archive['region'], bds=bds, columns=columns)
     if D is None or D.size == 0:
         return None
-    # the extra half day: 2018 is between two leap years (as in read_ICESat2)
-    D.assign(time=D.delta_time/24/3600/365.25+2018.+0.5/365.25)
+    D.assign(time=time_from_delta_time(D.delta_time))
     return D
 
 
