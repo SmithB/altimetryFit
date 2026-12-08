@@ -882,13 +882,19 @@ def fit_altimetry(xy0=None, Width=4e4, \
         if sensor_dict is None:
             sensor_dict={}
 
-        if 'POCA' in GI_files:
+        if GI_files is not None and any(key in GI_files for key in ['POCA', 'swath', 'CS2_archive']):
             # read_optical_data returns D=None if it found no optical data
             if D is None:
                 D=[]
             sensor_dict.update( {val:key for key,val in radar_key().items()})
+            # optional CS2 parameters (--param_files CS2:file): bias_lookup_dir, and
+            # POCA_correction_file / swath_correction_file to override its table names
+            CS2_params = (params or {}).get('CS2', {})
             D += read_CS2_data(xy0, W, GI_files, apply_filters=True,
-                DEM_file=DEM_file, dem_tol=DEM_tol, bias_lookup_dir=params['CS2']['bias_lookup_dir'],
+                DEM_file=DEM_file, dem_tol=DEM_tol, bias_lookup_dir=CS2_params.get('bias_lookup_dir'),
+                POCA_correction_file=CS2_params.get('POCA_correction_file'),
+                swath_correction_file=CS2_params.get('swath_correction_file'),
+                hemisphere=hemisphere,
                 sensor_dict=radar_key(), POCA_sensor=radar_key()['CS2_POCA'])
 
         if D is None or all(Di is None for Di in D):
