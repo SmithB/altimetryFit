@@ -238,6 +238,9 @@ def read_optical_data(xy0, W, hemisphere=1, GI_files=None, \
         Hemisphere. The default is 1.
     GI_files : dict, optional
         dictionary giving the location of geoindex files for each data type. The default is None.
+        ICESat-2 can instead come from an ATL06T GeoParquet database (altimetryData.atl06t):
+        "ICESat2_ATL06T": {"root": ROOT, "version": "current" or a version or pin name,
+        "exclude_incomplete": false}, or just its ROOT.  Give "ICESat2" or "ICESat2_ATL06T", not both.
     bm_scale : dict, optional
         dictionary giving the scale of the blockmedian to apply for laser and DEM data. The default is None.
     DEM_sigma_corr : float, optional
@@ -323,9 +326,10 @@ def read_optical_data(xy0, W, hemisphere=1, GI_files=None, \
         no_decimation_mask = read_no_decimation_mask(no_decimation_mask, lagrangian_frame.xy0,
                                                      lagrangian_frame.W)
 
-    if 'ICESat2' in GI_files:
+    if 'ICESat2' in GI_files or 'ICESat2_ATL06T' in GI_files:
 
-        D = read_ICESat2(xy0, W, find_gI_files(GI_files['ICESat2']),
+        D = read_ICESat2(xy0, W, find_gI_files(GI_files.get('ICESat2', [])),
+                    archive=GI_files.get('ICESat2_ATL06T'),
                     SRS_proj4=SRS_proj4,
                     sensor=laser_dict['ICESat2'],
                     cplx_accept_threshold=0.25,
