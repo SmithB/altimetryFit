@@ -25,7 +25,10 @@ def select_gIs_by_cycle(gI_files, time_range):
         is2c = json.load(fh)
     # start dates of cycles 1, 2, ... N
     cycle_start = np.array([datetime.datetime(*jj) for jj in is2c.values()])
-    date_range = [datetime.datetime(2018, 1, 1) + datetime.timedelta(days = (jj-2018)*365.25) for jj in time_range]
+    # dates (UTC) of the time range: time = 2018 + (days since 2018-01-01 + 0.5)/365.25
+    # (see read_ICESat2), so the half day is subtracted
+    date_range = [datetime.datetime(2018, 1, 1) + datetime.timedelta(days = (jj-2018)*365.25 - 0.5)
+                  for jj in time_range]
     # first and last cycles, inclusive: a date is in the cycle whose number is the
     # count of cycle starts on or before it (0 before cycle 1).  The calendar can
     # end before the data do: a date after its last start is in cycle N or later,
@@ -41,6 +44,144 @@ def select_gIs_by_cycle(gI_files, time_range):
                 gI_files.remove(gI_file)
         except Exception:
             pass
+
+# fields read from an ATL06T database (altimetryData.atl06t): those of the tile reader, less latitude and
+# longitude, which ATL06T does not store (x and y come from its geometry)
+ATL06T_FIELDS = ['delta_time', 'h_li', 'h_li_sigma', 'atl06_quality_summary', 'segment_id', 'sigma_geo_h',
+                 'dh_fit_dx', 'dh_fit_dy', 'n_fit_photons', 'w_surface_window_final', 'snr_significance',
+                 'tide_ocean', 'x_atc', 'seg_azimuth', 'ref_azimuth', 'ref_coelv', 'rgt', 'cycle_number',
+                 'valid', 'BP', 'LR', 'spot']
+
+
+def ATL06T_source(archive):
+    """
+    the dict {"root": ROOT, "version": VERSION, "exclude_incomplete": bool} for an ATL06T database given as its
+    root directory or as such a dict (with defaults for the missing keys).  VERSION is 'current' (the default), a
+    version name (e.g. v2026-12-16), or a pin name (ROOT/pins/NAME).
+    """
+    if isinstance(archive, (str, os.PathLike)):
+        archive = {'root': str(archive)}
+    if 'root' not in archive:
+        raise ValueError(f'an ATL06T database needs a root: {archive}')
+    return {'version': 'current', 'exclude_incomplete': False, **archive}
+
+
+def is_ATL06T_root(path):
+    """True for the root of an ATL06T database (a directory holding 'current' or version directories)"""
+    return isinstance(path, str) and os.path.isdir(path) and \
+        (os.path.lexists(os.path.join(path, 'current')) or os.path.isfile(os.path.join(path, 'version.json')))
+
+
+# the ATL06T database of each hemisphere: its subdirectory in a release directory (e.g.
+# /Volumes/ice1/ben/ATL06T/007/{Arctic,Antarctic}), and its CRS
+ATL06T_HEMISPHERES = {1: ('Arctic', 'EPSG:3413'), -1: ('Antarctic', 'EPSG:3031')}
+
+
+def ATL06T_for_hemisphere(archive, hemisphere):
+    """
+    the ATL06T source (as ATL06T_source gives it) for a hemisphere (1: Arctic, -1: Antarctic).  Its root may be
+    an ATL06T database, or a release directory holding one database for each hemisphere (in its Arctic and
+    Antarctic subdirectories).  Raises ValueError if there is no database for the hemisphere, or if the
+    database's CRS is not the hemisphere's.
+    """
+    from altimetryData import atl06t
+    src = ATL06T_source(archive)
+    if hemisphere not in ATL06T_HEMISPHERES:
+        raise ValueError(f'hemisphere must be 1 or -1, not {hemisphere}')
+    region, crs = ATL06T_HEMISPHERES[hemisphere]
+    if not is_ATL06T_root(src['root']) and is_ATL06T_root(os.path.join(src['root'], region)):
+        src['root'] = os.path.join(src['root'], region)
+    if not is_ATL06T_root(src['root']):
+        raise ValueError(f"no ATL06T database for the {region} in {src['root']}")
+    db_crs = atl06t.read_version(src['root'], src['version']).get('crs')
+    if db_crs != crs:
+        raise ValueError(f"the ATL06T database {src['root']} is in {db_crs}, not in {crs} (hemisphere {hemisphere})")
+    return src
+
+
+def pin_ATL06T_version(geoIndex_dict, key='ICESat2_ATL06T'):
+    """
+    replace 'current' (or a pin name) in the ATL06T entry of a geoIndex dict by the version it points to now, so
+    that every read of a run uses one version and the run records which; returns the version name, or None if
+    the dict has no ATL06T entry
+    """
+    if geoIndex_dict is None or key not in geoIndex_dict:
+        return None
+    from altimetryData import atl06t
+    src = ATL06T_source(geoIndex_dict[key])
+    src['version'] = os.path.basename(atl06t.resolve(src['root'], src['version']))
+    geoIndex_dict[key] = src
+    return src['version']
+
+
+def _footprint_grid(footprint):
+    """the cell centers (x, y), spacings (dx, dy), and wanted-cell mask of a footprint grid"""
+    fx, fy = np.asarray(footprint.x, dtype=float), np.asarray(footprint.y, dtype=float)
+    if fx.size < 2 or fy.size < 2:
+        raise ValueError('a footprint grid needs at least two columns and two rows')
+    z = np.asarray(footprint.z, dtype=float)
+    return fx, fy, fx[1]-fx[0], fy[1]-fy[0], np.isfinite(z) & (z != 0)
+
+
+def in_footprint(footprint, x, y):
+    """
+    whether each point (x, y) is in a wanted cell of a footprint: a pointCollection.grid.data whose cells with
+    finite, nonzero z are wanted
+    """
+    fx, fy, dx, dy, want = _footprint_grid(footprint)
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    out = np.zeros(x.shape, dtype=bool)
+    ok = np.isfinite(x) & np.isfinite(y)
+    col = np.zeros(x.shape, dtype=int)
+    row = np.zeros(x.shape, dtype=int)
+    col[ok] = np.round((x[ok] - fx[0])/dx).astype(int)
+    row[ok] = np.round((y[ok] - fy[0])/dy).astype(int)
+    ok &= (col >= 0) & (col < fx.size) & (row >= 0) & (row < fy.size)
+    out[ok] = want[row[ok], col[ok]]
+    return out
+
+
+def footprint_points(footprint, spacing=500.):
+    """points sampling the wanted cells of a footprint, at most `spacing` apart, edges included"""
+    fx, fy, dx, dy, want = _footprint_grid(footprint)
+    rows, cols = np.nonzero(want)
+    n = int(np.ceil(max(abs(dx), abs(dy))/spacing))
+    o = np.linspace(-0.5, 0.5, n+1)
+    ox, oy = np.meshgrid(o*dx, o*dy)
+    return ((fx[cols][:, None] + ox.ravel()[None, :]).ravel(),
+            (fy[rows][:, None] + oy.ravel()[None, :]).ravel())
+
+
+def read_ATL06T(xy0, W, archive, t_range=None, threads=4, footprint=None):
+    """
+    ATL06 segments within the box of width W centered on xy0 (and within t_range, decimal years, if given) from an
+    ATL06T GeoParquet database (altimetryData.atl06t), as a pointCollection.data with x, y, and ATL06T_FIELDS,
+    like the tile reader: every field float64, NaN where ATL06T holds an integer fill value.  With a footprint
+    (see read_ICESat2), only the S2 level-12 cells that meet it, and their neighbours, are read.  Returns
+    (data or None, version name)
+    """
+    from altimetryData import atl06t
+    src = ATL06T_source(archive)
+    bbox = (xy0[0]-W['x']/2, xy0[1]-W['y']/2, xy0[0]+W['x']/2, xy0[1]+W['y']/2)
+    cells = None
+    if footprint is not None:
+        epsg = int(atl06t.read_version(src['root'], src['version'])['crs'].split(':')[1])
+        cells = atl06t.cells_for_points(*footprint_points(footprint), epsg)
+    D, info = atl06t.read_box(src['root'], bbox=bbox, time_range=t_range, columns=ATL06T_FIELDS,
+                              version=src['version'], exclude_incomplete=src['exclude_incomplete'],
+                              threads=threads, as_pointCollection=False, return_info=True, cells=cells)
+    if D['x'].size == 0:
+        return None, info['version']
+    out = {}
+    for field, val in D.items():
+        val = np.asarray(val)
+        if field in atl06t.COLUMN_NAMES and np.issubdtype(val.dtype, np.integer):
+            fill = atl06t.INTEGER_FILL[str(atl06t.SCHEMA.field(field).type)]
+            out[field] = np.where(val == fill, np.nan, val.astype(np.float64))
+        else:
+            out[field] = val.astype(np.float64)
+    return pc.data().from_dict(out), info['version']
+
 
 def segDifferenceFilter(D6, tol=2, setValid=True, toNaN=False, subset=False):
     dAT=20.
@@ -73,9 +214,20 @@ def read_ICESat2(xy0, W, gI_files, sensor=None, SRS_proj4=None, tiled=True, \
                  seg_diff_tol=2, blockmedian_scale=None, cplx_accept_threshold=0.,
                  DEM_slope_bias_scale=None,
                  t_range=None, target_area=None, N_target=None,
-                 no_decimation_mask=None, lagrangian_frame=None):
+                 no_decimation_mask=None, lagrangian_frame=None, archive=None, footprint=None):
     '''
     Read ICESat-2 ATL06 data for a region, edit them, and decimate them along track
+
+    The data come from gI_files (pointCollection geoIndex files or tilingSchema json files of ATL06 tiles) or
+    from an ATL06T GeoParquet database (altimetryData.atl06t): archive, given as its root directory or as
+    {"root": ROOT, "version": "current" or a version or pin name, "exclude_incomplete": false}.  An entry of
+    gI_files that is an ATL06T root directory is read as a database too.  Tiles and a database are not combined
+    (they hold the same segments).
+
+    footprint (a pointCollection.grid.data, optional) limits the read to the box's cells with finite, nonzero z
+    (e.g. where a DEM has data, with a margin for the along-track editing): the tile reader reads only the
+    10-km bins that meet the footprint, the database only the S2 level-12 cells that do (and their neighbours),
+    and only the data in the footprint are kept, at their measured positions.
 
     With N_target, the blockmedian scale is increased from blockmedian_scale
     so that about N_target values are returned.  With a lagrangian_frame (in
@@ -107,10 +259,30 @@ def read_ICESat2(xy0, W, gI_files, sensor=None, SRS_proj4=None, tiled=True, \
          'y':np.r_[np.floor((xy0[1]-W['y']/2)/dx), np.ceil((xy0[1]+W['y']/2)/dx)+1]*dx}
     px, py=np.meshgrid(np.arange(bds['x'][0], bds['x'][1], dx),
                        np.arange(bds['y'][0], bds['y'][1], dx))
+    if footprint is not None:
+        # only the tile bins (centered on multiples of dx) that meet the footprint
+        fp_x, fp_y = footprint_points(footprint)
+        px, py = np.unique(np.c_[np.round(fp_x/dx), np.round(fp_y/dx)]*dx, axis=0).T
     D0=[]
+
+    gI_files = list(gI_files or [])
+    archives = ([archive] if archive is not None else []) + [f for f in gI_files if is_ATL06T_root(f)]
+    gI_files = [f for f in gI_files if not is_ATL06T_root(f)]
+    if archives and gI_files:
+        raise ValueError('read_ICESat2: give ATL06 tiles (gI_files) or an ATL06T database, not both: '
+                         f'{gI_files} and {archives}')
 
     if t_range is not None:
         select_gIs_by_cycle(gI_files, t_range)
+
+    for this_archive in archives:
+        # a day's margin: the time range is applied exactly below (D0.time)
+        t_read = None if t_range is None else [t_range[0] - 1/365.25, t_range[1] + 1/365.25]
+        D_arch, version = read_ATL06T(xy0, W, this_archive, t_range=t_read, footprint=footprint)
+        if D_arch is not None:
+            D0 += [D_arch]
+        print(f"\t read_ICESat-2: ATL06T {ATL06T_source(this_archive)['root']} version {version}: "
+              f"{0 if D_arch is None else D_arch.size} segments")
 
     for gI_file in gI_files:
         try:
@@ -147,6 +319,8 @@ def read_ICESat2(xy0, W, gI_files, sensor=None, SRS_proj4=None, tiled=True, \
     # remove points outside the requested region
     D0.index((D0.x>xy0[0]-W['x']/2) & (D0.x<xy0[0]+W['x']/2) &
              (D0.y>xy0[1]-W['y']/2) & (D0.y<xy0[1]+W['y']/2))
+    if footprint is not None:
+        D0.index(in_footprint(footprint, D0.x, D0.y))
 
 
     if remove_overlap:

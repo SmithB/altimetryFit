@@ -1481,6 +1481,12 @@ def parse_inputs(argv):
     # read in the geoIndex locations
     with open(args.GeoIndex_source_file) as fh:
         args.geoIndex_dict=json.load(fh)
+    # an ATL06T database given as 'current' (or a pin) is read at the version current now, for every read of
+    # this run; the version is then recorded with the other input arguments
+    from altimetryFit.read_ICESat2 import pin_ATL06T_version
+    ATL06T_version = pin_ATL06T_version(args.geoIndex_dict)
+    if ATL06T_version is not None:
+        print(f"ICESat2_ATL06T: version {ATL06T_version}")
 
     if args.full_FAC_correction:
         args.calc_FAC_anomaly=False

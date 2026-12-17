@@ -7,6 +7,14 @@ Estimate jitter (along-track), stripe (cross-track), and planar bias
 parameters for a single DEM by comparing it directly against overlapping
 ICESat-2 elevations.
 
+The ICESat-2 data come from the ATL06 tiles named in a geoIndex source file
+(its "ICESat2" entry), or from an ATL06T GeoParquet database
+(altimetryData.atl06t): --ATL06T, or the "ICESat2_ATL06T" entry of the
+geoIndex source file.  A database is given as its root
+(/Volumes/ice1/ben/ATL06T/007/Arctic) or as a release directory holding the
+Arctic and Antarctic databases (/Volumes/ice1/ben/ATL06T/007), from which
+--Hemisphere chooses.
+
 @author: ben
 """
 import sys
@@ -23,12 +31,13 @@ import json
 import numpy as np
 import h5py
 import scipy.sparse as sp
+import scipy.ndimage as ndi
 import sparseqr
 import LSsurf as LS
 import pointCollection as pc
 
 from altimetryFit.read_optical import find_gI_files
-from altimetryFit.read_ICESat2 import read_ICESat2
+from altimetryFit.read_ICESat2 import read_ICESat2, ATL06T_source, ATL06T_for_hemisphere
 from altimetryFit.sensors import laser_key
 from altimetryFit.fit_altimetry import get_SRS_proj4
 from altimetryFit.bias_functions.DEM_jitter_fit import (
@@ -66,31 +75,127 @@ def read_DEM(DEM_file):
     return DEM, DEM_sigma
 
 
-def read_overlapping_ICESat2(DEM, geoIndex_source_file, hemisphere=1,
+def ICESat2_sources(geoIndex_source_file=None, ATL06T=None, ATL06T_version=None, hemisphere=1):
+    """
+    The ICESat-2 sources for read_ICESat2, as (gI_files, ATL06T source).
+
+    Parameters
+    ----------
+    geoIndex_source_file : str, optional
+        JSON file (the format of fit_altimetry's GeoIndex_source_file).  Its
+        "ICESat2" entry names ATL06 tiles (geoIndex or tilingSchema globs),
+        its "ICESat2_ATL06T" entry an ATL06T database.
+    ATL06T : str or dict, optional
+        An ATL06T database: its root, or a release directory with Arctic and
+        Antarctic databases, or a dict {"root": ..., "version": ...,
+        "exclude_incomplete": ...}.  Replaces the ICESat-2 entries of
+        geoIndex_source_file.
+    ATL06T_version : str, optional
+        The database version to read (a version or pin name).  The default
+        is the source's own "version", or 'current'.
+    hemisphere : int, optional
+        1 for the Arctic, -1 for the Antarctic.  Chooses the database in a
+        release directory, and must match the database's CRS.
+
+    Returns
+    -------
+    gI_files : list of str
+        ATL06 tile index files (empty when a database is read).
+    archive : dict or None
+        The ATL06T source, with its root and its version resolved (so that
+        the fit records the version it read), or None.
+    """
+    gI_files, archive = [], None
+    if geoIndex_source_file is not None:
+        with open(geoIndex_source_file, 'r') as fh:
+            geoIndex_dict = json.load(fh)
+        gI_files = find_gI_files(geoIndex_dict.get('ICESat2', []))
+        archive = geoIndex_dict.get('ICESat2_ATL06T')
+    if ATL06T is not None:
+        gI_files, archive = [], ATL06T
+    if archive is None:
+        if len(gI_files) == 0:
+            raise ValueError('fit_DEM_bias: no ICESat-2 source: give an ATL06T database, or a geoIndex source file '
+                             'with an "ICESat2" or "ICESat2_ATL06T" entry')
+        return gI_files, None
+    archive = ATL06T_source(archive)
+    if ATL06T_version is not None:
+        archive['version'] = ATL06T_version
+    archive = ATL06T_for_hemisphere(archive, hemisphere)
+    from altimetryData import atl06t
+    archive['version'] = os.path.basename(atl06t.resolve(archive['root'], archive['version']))
+    return gI_files, archive
+
+
+def DEM_footprint(DEM, res=1000., margin=1):
+    """
+    The footprint of a DEM's valid data, as a grid of res-sized blocks: 1
+    for the blocks with valid (finite) DEM values and the blocks within
+    margin blocks of them, 0 elsewhere.  The margin keeps the along-track
+    editing and blockmedian of the ICESat-2 data the same near the DEM's
+    data as in a read of the whole box.  None if the DEM has no valid data.
+    """
+    valid = np.isfinite(DEM.z)
+    if not np.any(valid):
+        return None
+    x0 = (np.floor(np.min(DEM.x)/res) - margin)*res
+    y0 = (np.floor(np.min(DEM.y)/res) - margin)*res
+    nx = int(np.floor(np.max(DEM.x)/res) - np.floor(np.min(DEM.x)/res)) + 1 + 2*margin
+    ny = int(np.floor(np.max(DEM.y)/res) - np.floor(np.min(DEM.y)/res)) + 1 + 2*margin
+    rows, cols = np.nonzero(valid)
+    blocks = np.zeros((ny, nx), dtype=bool)
+    blocks[np.floor((np.asarray(DEM.y)[rows] - y0)/res).astype(int),
+           np.floor((np.asarray(DEM.x)[cols] - x0)/res).astype(int)] = True
+    if margin > 0:
+        blocks = ndi.binary_dilation(blocks, structure=np.ones((3, 3), dtype=bool), iterations=int(margin))
+    return pc.grid.data().from_dict({'x': x0 + (np.arange(nx) + 0.5)*res,
+                                     'y': y0 + (np.arange(ny) + 0.5)*res,
+                                     'z': blocks.astype(float)})
+
+
+def read_overlapping_ICESat2(DEM, geoIndex_source_file=None, hemisphere=1,
                               max_dt=1.5, blockmedian_scale=100.,
-                              DEM_time=None):
+                              DEM_time=None, sources=None, footprint_res=1000.):
     """
     Read ICESat-2 data overlapping a DEM, using a geoIndex_source_file
-    (the same JSON format used by fit_altimetry's GeoIndex_source_file).
+    (the same JSON format used by fit_altimetry's GeoIndex_source_file),
+    or sources, as ICESat2_sources gives them.
+
+    With footprint_res (m), only the data in the footprint of the DEM's
+    valid data (DEM_footprint, in blocks of this size) are read; with
+    footprint_res=0 or None, the data in the DEM's whole box.
     """
     XR = np.array([np.nanmin(DEM.x), np.nanmax(DEM.x)])
     YR = np.array([np.nanmin(DEM.y), np.nanmax(DEM.y)])
+    footprint = None
+    if footprint_res:
+        footprint = DEM_footprint(DEM, res=footprint_res)
+        if footprint is None:
+            return None
+        rows, cols = np.nonzero(footprint.z)
+        # the box of the footprint's blocks, within the DEM's box (as in a read of the whole box, nothing
+        # beyond the DEM's box is read)
+        XR = np.clip(np.array([np.min(footprint.x[cols]), np.max(footprint.x[cols])])
+                     + footprint_res*np.array([-0.5, 0.5]), XR[0], XR[1])
+        YR = np.clip(np.array([np.min(footprint.y[rows]), np.max(footprint.y[rows])])
+                     + footprint_res*np.array([-0.5, 0.5]), YR[0], YR[1])
     xy0 = [np.mean(XR), np.mean(YR)]
     W = {'x': np.diff(XR)[0], 'y': np.diff(YR)[0]}
 
-    with open(geoIndex_source_file, 'r') as fh:
-        geoIndex_dict = json.load(fh)
-    gI_files = find_gI_files(geoIndex_dict['ICESat2'])
+    if sources is None:
+        sources = ICESat2_sources(geoIndex_source_file, hemisphere=hemisphere)
+    gI_files, archive = sources
 
     t_range = None
     if DEM_time is not None and max_dt is not None:
         t_range = [DEM_time - max_dt, DEM_time + max_dt]
 
     D_list = read_ICESat2(xy0, W, gI_files, sensor=laser_key()['ICESat2'],
+                           archive=archive,
                            SRS_proj4=get_SRS_proj4(hemisphere),
                            cplx_accept_threshold=0.25,
                            blockmedian_scale=blockmedian_scale,
-                           t_range=t_range)
+                           t_range=t_range, footprint=footprint)
     D_list = [Di for Di in D_list if Di is not None]
     if len(D_list) == 0:
         return None
@@ -265,9 +370,10 @@ def write_output(out_file, DEM_file, bias_grids, summary):
         json.dump(_jsonify(summary), fh, indent=2)
 
 
-def fit_DEM_bias(DEM_file, geoIndex_source_file, DEM_bias_params_file=None,
+def fit_DEM_bias(DEM_file, geoIndex_source_file=None, DEM_bias_params_file=None,
                  hemisphere=1, max_dt=1.5, sigma_corr=1.0,
-                 blockmedian_scale=100., url_list_file=None, out_file=None):
+                 blockmedian_scale=100., url_list_file=None, out_file=None,
+                 ATL06T=None, ATL06T_version=None, footprint_res=1000.):
     """
     Estimate jitter, stripe, and planar bias parameters for a single DEM.
 
@@ -275,9 +381,10 @@ def fit_DEM_bias(DEM_file, geoIndex_source_file, DEM_bias_params_file=None,
     ----------
     DEM_file : str
         DEM geotiff filename.
-    geoIndex_source_file : str
-        JSON file mapping data-type names to geoIndex glob patterns (must
-        contain an 'ICESat2' entry), as used by fit_altimetry.py.
+    geoIndex_source_file : str, optional
+        JSON file mapping data-type names to geoIndex glob patterns, as used
+        by fit_altimetry.py.  Its 'ICESat2' entry (ATL06 tiles) or
+        'ICESat2_ATL06T' entry (an ATL06T database) is used.
     DEM_bias_params_file : str, optional
         key=value file giving jitter_*/stripe_* parameters for
         setup_DEM_jitter_fit (see default_args/DEM_jitter_bias_params.txt).
@@ -301,14 +408,29 @@ def fit_DEM_bias(DEM_file, geoIndex_source_file, DEM_bias_params_file=None,
         If given, write the bias grids to this h5 file (in the format read
         by altimetryFit.eval_model.read_DEM_biases) and a companion .json
         file with the fit summary.
+    ATL06T : str or dict, optional
+        ATL06T GeoParquet database to read the ICESat-2 data from: its root,
+        or a release directory with Arctic and Antarctic databases (chosen by
+        hemisphere).  Replaces the ICESat-2 entries of geoIndex_source_file.
+        See ICESat2_sources.
+    ATL06T_version : str, optional
+        Version (or pin name) of the ATL06T database.  The default is the
+        version current when the fit starts.
+    footprint_res : float, optional
+        ICESat-2 data are read only in the footprint of the DEM's valid
+        data: the blocks of this size (m) that hold valid DEM values, and
+        the blocks next to them.  0 or None reads the DEM's whole box.  The
+        default is 1000.
 
     Returns
     -------
     result : dict
         'bias_grids' : dict of pc.grid.data, keyed by
             'sensor_0_jitter_x_atc' / 'sensor_0_stripe_y_atc'.
-        'summary' : dict of fit-quality statistics, plane parameters, and
-            the along-track/cross-track transform.
+        'summary' : dict of fit-quality statistics, plane parameters, the
+            along-track/cross-track transform, and the ICESat-2 source
+            ('ICESat2_source': the ATL06T root and version, or the
+            geoIndex_source_file).
         'data' : pc.data, the ICESat-2/DEM residual data used in the fit,
             with per-point bias contributions assigned to dz_jitter,
             dz_stripe, and dz_plane.
@@ -335,20 +457,31 @@ def fit_DEM_bias(DEM_file, geoIndex_source_file, DEM_bias_params_file=None,
     jitter_params.pop('url_list_file', None)
     stripe_params.pop('url_list_file', None)
 
+    # resolve the ICESat-2 source (and the database version) before reading the DEM
+    sources = ICESat2_sources(geoIndex_source_file, ATL06T=ATL06T, ATL06T_version=ATL06T_version,
+                              hemisphere=hemisphere)
+    if sources[1] is not None:
+        ICESat2_source = sources[1]
+        print(f"fit_DEM_bias: ICESat-2 from ATL06T {ICESat2_source['root']}, version {ICESat2_source['version']}")
+    else:
+        ICESat2_source = {'geoIndex_source_file': geoIndex_source_file}
+
     DEM, DEM_sigma = read_DEM(DEM_file)
+    # get_ATC_xform fetches the DEM's PGC metadata (altimetryFit.get_pgc caches it in a meta
+    # directory), from which DEM_year takes the acquisition time; without it, DEM_year falls back
+    # to the date in the filename, so a DEM's first fit would use a different time from later ones
+    xform, poly = get_ATC_xform(DEM_file, url_list_file, params={})
     DEM_time = pc.grid.DEM_year(DEM_file)
 
-    D = read_overlapping_ICESat2(DEM, geoIndex_source_file, hemisphere=hemisphere,
+    D = read_overlapping_ICESat2(DEM, hemisphere=hemisphere,
                                   max_dt=max_dt, blockmedian_scale=blockmedian_scale,
-                                  DEM_time=DEM_time)
+                                  DEM_time=DEM_time, sources=sources, footprint_res=footprint_res)
     if D is None or D.size == 0:
         raise ValueError(f"fit_DEM_bias: no ICESat-2 data found overlapping {DEM_file}")
 
     D = compute_residuals(D, DEM, DEM_sigma=DEM_sigma, sigma_corr=sigma_corr)
     if D.size == 0:
         raise ValueError(f"fit_DEM_bias: no valid ICESat-2/DEM residuals for {DEM_file}")
-
-    xform, poly = get_ATC_xform(DEM_file, url_list_file, params={})
 
     Gd, constraint_list, grids, has_plane, _ = setup_jitter_stripe(
         D, DEM_file, xform, jitter_params, stripe_params)
@@ -372,6 +505,8 @@ def fit_DEM_bias(DEM_file, geoIndex_source_file, DEM_bias_params_file=None,
         'xform': {'origin': np.asarray(xform['origin']),
                   'basis_vectors': np.asarray(xform['basis_vectors'])},
         'poly': poly,
+        'ICESat2_source': ICESat2_source,
+        'footprint_res': footprint_res,
     }
 
     if out_file is not None:
@@ -390,8 +525,17 @@ def parse_inputs(argv):
         description='Estimate jitter, stripe, and planar bias parameters for a single DEM.',
         fromfile_prefix_chars='@')
     parser.add_argument('filename', type=str, help='DEM filename')
-    parser.add_argument('--geoIndex_source_file', '-g', type=str, required=True,
-                         help='JSON file giving geoIndex glob patterns for each data type (must include an "ICESat2" entry)')
+    parser.add_argument('--geoIndex_source_file', '-g', type=str,
+                         help='JSON file giving geoIndex glob patterns for each data type: its "ICESat2" entry '
+                              '(ATL06 tiles) or "ICESat2_ATL06T" entry (an ATL06T database) is used')
+    parser.add_argument('--ATL06T', type=str,
+                         help='ATL06T GeoParquet database to read ICESat-2 from: a database root (e.g. '
+                              '/Volumes/ice1/ben/ATL06T/007/Arctic), or a release directory with Arctic and Antarctic '
+                              'databases (e.g. /Volumes/ice1/ben/ATL06T/007), from which --Hemisphere chooses.  '
+                              'Replaces the ICESat-2 entries of --geoIndex_source_file')
+    parser.add_argument('--ATL06T_version', type=str,
+                         help='version (e.g. v2026-12-16) or pin name of the ATL06T database.  The default is the '
+                              'version current when the fit starts')
     parser.add_argument('--DEM_grid_bias_params_file', type=str,
                          help='file containing key=value DEM bias parameters (jitter_*/stripe_* prefixes)')
     parser.add_argument('--url_list_file', '-u', type=str,
@@ -402,12 +546,18 @@ def parse_inputs(argv):
                          help='ICESat-2 data are restricted to within this many years of the DEM acquisition date')
     parser.add_argument('--sigma_corr', type=float, default=1.0,
                          help='additional uncertainty (m) added in quadrature to the ICESat-2/DEM residuals')
+    parser.add_argument('--footprint_res', type=float, default=1000.,
+                         help='read ICESat-2 data only in the blocks of this size (m) that hold valid DEM data, and '
+                              'the blocks next to them; 0 reads the whole box of the DEM')
     parser.add_argument('--blockmedian_scale', type=float, default=100.,
                          help='blockmedian scale (m) for the ICESat-2 data')
     parser.add_argument('--out_file', '-o', type=str,
                          help='output h5 file (a companion .json file with the fit summary is also written)')
     parser.add_argument('--THREADS', type=int, default=1, help='number of threads to use')
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.geoIndex_source_file is None and args.ATL06T is None:
+        parser.error('give --ATL06T or --geoIndex_source_file')
+    return args
 
 
 def main(argv=None):
@@ -419,7 +569,10 @@ def main(argv=None):
                            sigma_corr=args.sigma_corr,
                            blockmedian_scale=args.blockmedian_scale,
                            url_list_file=args.url_list_file,
-                           out_file=args.out_file)
+                           out_file=args.out_file,
+                           ATL06T=args.ATL06T,
+                           ATL06T_version=args.ATL06T_version,
+                           footprint_res=args.footprint_res)
     print(json.dumps(_jsonify(result['summary']), indent=2))
 
 
