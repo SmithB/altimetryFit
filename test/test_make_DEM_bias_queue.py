@@ -137,3 +137,11 @@ def test_queue_segment_cap(tmp_path):
     queue = open(os.path.join(run_dir, 'queue.txt')).read().splitlines()
     order = groups.sort_values(['predicted_segments', 'group'], ascending=[False, True]).group
     assert [line.split('--DEM_list=lists/')[1].split('.txt')[0] for line in queue] == list(order)
+
+
+def test_no_CRS():
+    # a file without georeferencing has pixel-coordinate bounds and no EPSG
+    inv = _inventory().assign(EPSG=3031.)
+    inv.loc[inv.file == '/d/b.tif', 'EPSG'] = np.nan
+    sel, left_out = mq.select_DEMs(inv)
+    assert left_out['no CRS'] == 1 and '/d/b.tif' not in set(sel.file) and len(sel) == 9

@@ -25,7 +25,7 @@ In --run_dir, the script writes:
 Each command reads the ATL06T version resolved when the queue is made (--ATL06T_version, or the current
 version of --ATL06T), so the whole run reads one version.  Groups whose tables exist in run_dir are left out
 unless --all.  DEMs too early or too late to have ICESat-2 data within --max_dt of their time, and those
-without a time or bounds, are left out.
+without a time, bounds or CRS, are left out.
 """
 import os
 import sys
@@ -164,7 +164,7 @@ def make_groups(inv, region, tile_size=1.e5, time_bin=1., max_DEMs=40, max_area_
 def select_DEMs(inv, max_dt=1.5, t_IS2=(IS2_START, None), bounds=None):
     """
     The inventory's DEMs that can have ICESat-2 data within max_dt (t_IS2: the first and last ICESat-2 times;
-    None: no limit), with a time and bounds, and (bounds: [xmin, xmax, ymin, ymax]) whose bounds' centres are
+    None: no limit), with a time, bounds and (if the inventory has an EPSG column) a CRS, and (bounds: [xmin, xmax, ymin, ymax]) whose bounds' centres are
     in bounds.  Returns (selected, counts of those left out by reason).
     """
     left_out = {}
@@ -172,6 +172,11 @@ def select_DEMs(inv, max_dt=1.5, t_IS2=(IS2_START, None), bounds=None):
     if 'error' in inv.columns:
         ok &= inv.error.isna()
     left_out['no time or bounds'] = int((~ok).sum())
+    if 'EPSG' in inv.columns:
+        # files without georeferencing: their bounds are pixel coordinates
+        no_crs = ok & inv.EPSG.isna()
+        left_out['no CRS'] = int(no_crs.sum())
+        ok &= ~no_crs
     early = ok & (inv.t_DEM < t_IS2[0] - max_dt)
     left_out['before ICESat-2'] = int(early.sum())
     late = ok & (inv.t_DEM > t_IS2[1] + max_dt) if t_IS2[1] is not None else ok & False
