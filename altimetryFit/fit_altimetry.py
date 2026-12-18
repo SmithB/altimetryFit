@@ -505,6 +505,14 @@ def fit_altimetry(xy0=None, Width=4e4, \
             DEM_tol=None,\
             data_sigma_max=None,\
             problem_DEM_files=None,\
+            DEM_block_stats_files=None,\
+            DEM_block_RDE_max=None,\
+            DEM_block_f_edited_max=None,\
+            DEM_block_N_min=50,\
+            DEM_block_RDE_rel_max=None,\
+            DEM_block_RDE_rel_floor=0.5,\
+            DEM_block_rel_N_others=2,\
+            DEM_block_RDE_field='RDE',\
             water_mask_threshold=None, \
             bm_scale=None,
             N_target=None,\
@@ -853,6 +861,21 @@ def fit_altimetry(xy0=None, Width=4e4, \
         if DEM_grid_bias_params is not None and 'jitter_url_list_file' in DEM_grid_bias_params:
             pgc_url_file=DEM_grid_bias_params['jitter_url_list_file']
 
+        DEM_block_screen = None
+        if DEM_block_stats_files is not None and len(DEM_block_stats_files) > 0:
+            from altimetryFit.DEM_block_stats import DEMBlockScreen
+            # statistics for the blocks that overlap the area read (all the DEMs in
+            # each, for the relative test)
+            read_bounds = [[this_xy0[0] - this_W['x']/2, this_xy0[0] + this_W['x']/2],
+                           [this_xy0[1] - this_W['y']/2, this_xy0[1] + this_W['y']/2]]
+            DEM_block_screen = DEMBlockScreen(DEM_block_stats_files, RDE_max=DEM_block_RDE_max,
+                                              f_edited_max=DEM_block_f_edited_max,
+                                              N_min=DEM_block_N_min,
+                                              RDE_rel_max=DEM_block_RDE_rel_max,
+                                              RDE_rel_floor=DEM_block_RDE_rel_floor,
+                                              rel_N_others=DEM_block_rel_N_others,
+                                              RDE_field=DEM_block_RDE_field,
+                                              bounds=read_bounds, VERBOSE=verbose)
         D, sensor_dict, DEM_meta_dict = read_optical_data(\
                                 this_xy0, this_W,\
                                 GI_files=GI_files, \
@@ -874,6 +897,7 @@ def fit_altimetry(xy0=None, Width=4e4, \
                                 DEM_sigma_corr=DEM_sigma_corr,\
                                 hemisphere=hemisphere,
                                 problem_DEM_files=problem_DEM_files,
+                                DEM_block_screen=DEM_block_screen,
                                 seg_diff_tol=seg_diff_tol,
                                 xy_bias_file=xy_bias_file,
                                 no_decimation_mask=no_decimation_mask_file,
@@ -1348,6 +1372,14 @@ def parse_inputs(argv):
     parser.add_argument('--slope_bias_recompute_E', action='store_true', help='in a fit that rereads data with slope-bias fields (--matched, --reread_file, error calculations): if the expected offsets of the fit that made the fields differ from this fit\'s --slope_bias_E_geo/--slope_bias_E_rate (or are not recorded), recompute E_scale_z_x, E_scale_z_y from this fit\'s options (the slopes are kept).  Without it, the saved values are used, and a message says so')
     parser.add_argument('--data_sigma_max', type=float, help="points with sigma estimates larger than this value will be ignored")
     parser.add_argument('--problem_DEM_files', type=str, help='files listing problematic DEM files, comma separated')
+    parser.add_argument('--DEM_block_stats_files', type=str, help="GeoParquet files of DEM-ICESat-2 misfit statistics in 20-km blocks (the blocks tables of fit_DEM_bias.py, or from DEM_block_stats.py --collect), comma separated, wildcards allowed.  With --DEM_block_RDE_max, --DEM_block_RDE_rel_max and/or --DEM_block_f_edited_max, each DEM's data in blocks that fail those tests are removed (see altimetryFit.DEM_block_stats.DEMBlockScreen)")
+    parser.add_argument('--DEM_block_RDE_max', type=float, help='DEM block screen: remove DEM data in blocks where the RDE of the ICESat-2 minus DEM residuals is larger than this (m)')
+    parser.add_argument('--DEM_block_f_edited_max', type=float, help='DEM block screen: remove DEM data in blocks where the fraction of ICESat-2 points edited is larger than this')
+    parser.add_argument('--DEM_block_N_min', type=int, default=50, help='DEM block screen: blocks with fewer ICESat-2 points are not judged (kept)')
+    parser.add_argument('--DEM_block_RDE_rel_max', type=float, help='DEM block screen: remove DEM data in blocks where the RDE is larger than this times the median RDE of the other DEMs (from other dates) in the same block, and larger than --DEM_block_RDE_rel_floor')
+    parser.add_argument('--DEM_block_RDE_rel_floor', type=float, default=0.5, help='DEM block screen: the relative test removes only blocks with RDE larger than this (m)')
+    parser.add_argument('--DEM_block_RDE_field', type=str, default='RDE', help="DEM block screen: the RDE column tested: RDE (the default: the RDE after the fit of each DEM's bias, in fit_DEM_bias's blocks tables) or RDE_0 (about an offset and a rate in each block: DEM_block_stats.py tables)")
+    parser.add_argument('--DEM_block_rel_N_others', type=int, default=2, help='DEM block screen: the relative test needs at least this many other DEMs (from other dates) in the block')
     parser.add_argument('--map_dir','-m', type=path)
     parser.add_argument('--firn_directory', type=path, help='directory containing firn model')
     parser.add_argument('--firn_model', type=str, help='firn model name')
@@ -1687,6 +1719,14 @@ def main(argv=None):
             reference_DEM_uncertainty=args.reference_DEM_uncertainty,\
             reference_DEM_add_geoid=args.reference_DEM_add_geoid,\
             problem_DEM_files=args.problem_DEM_files,\
+            DEM_block_stats_files=args.DEM_block_stats_files,\
+            DEM_block_RDE_max=args.DEM_block_RDE_max,\
+            DEM_block_f_edited_max=args.DEM_block_f_edited_max,\
+            DEM_block_N_min=args.DEM_block_N_min,\
+            DEM_block_RDE_rel_max=args.DEM_block_RDE_rel_max,\
+            DEM_block_RDE_rel_floor=args.DEM_block_RDE_rel_floor,\
+            DEM_block_rel_N_others=args.DEM_block_rel_N_others,\
+            DEM_block_RDE_field=args.DEM_block_RDE_field,\
             hemisphere=args.Hemisphere, \
             reread_dirs=args.reread_dirs, \
             out_name=args.out_name, \

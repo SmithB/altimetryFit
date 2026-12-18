@@ -212,7 +212,8 @@ def read_DEM_data(xy0, W, sensor_dict, gI_files=None, hemisphere=1, sigma_corr=2
                   include_xtrack=False, VERBOSE=True,
                   no_decimation_mask=None,
                   lagrangian_frame=None,
-                  read_shift_estimates=False):
+                  read_shift_estimates=False,
+                  DEM_block_screen=None):
     '''
     Read DEM data for a region, and decimate them
 
@@ -229,6 +230,11 @@ def read_DEM_data(xy0, W, sensor_dict, gI_files=None, hemisphere=1, sigma_corr=2
     the tests in apply_DEM_metadata are skipped, and the estimated horizontal
     shift and tilt are applied to the others.  By default (False), the
     _shift_est.h5 files are not read, and the DEMs are used as they are.
+
+    With a DEM_block_screen (altimetryFit.DEM_block_stats.DEMBlockScreen), the
+    data of each DEM in the blocks (20-km squares on a fixed grid) where its
+    ICESat-2 misfit statistics fail the screen's tests are removed, before the
+    decimation; every tile that reads a DEM removes the same blocks.
 
     The time of each DEM is its full acquisition time, from its PGC metadata
     (see DEM_acquisition_time; the metadata are downloaded if they are not
@@ -366,6 +372,16 @@ def read_DEM_data(xy0, W, sensor_dict, gI_files=None, hemisphere=1, sigma_corr=2
         if os.path.isfile(mask_file):
             keep = pc.grid.data().from_geotif(mask_file).interp(Di.x, Di.y) < 0.1
             Di.index(keep)
+
+    if DEM_block_screen is not None:
+        # remove the data in blocks where the DEM's misfit to ICESat-2 is large
+        # (see altimetryFit.DEM_block_stats)
+        N_before = sum(Di.size for Di in D)
+        D = DEM_block_screen.apply(D)
+        if VERBOSE:
+            N_removed = N_before - sum(Di.size for Di in D)
+            print(f"\tread_DEM_data: the DEM block screen removed {N_removed} of {N_before} DEM data "
+                  f"(from {len(DEM_block_screen.removed)} DEMs read so far)")
 
     if D is None or len(D)==0:
         return None, sensor_dict, None

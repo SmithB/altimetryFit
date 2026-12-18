@@ -79,6 +79,9 @@ dev = ["flake8", "pytest>=4.6", "pytest-cov"]
 "bias_stats_from_tiles.py" = "scripts.bias_stats_from_tiles:main"
 "fit_altimetry.py" = "altimetryFit.fit_altimetry:main"
 "fit_DEM_bias.py" = "altimetryFit.fit_DEM_bias:main"
+"DEM_bias_tables.py" = "altimetryFit.DEM_bias_tables:main"
+"DEM_inventory.py" = "altimetryFit.DEM_inventory:main"
+"make_DEM_bias_queue.py" = "scripts.make_DEM_bias_queue:main"
 
 [tool.setuptools]
 script-files = ["scripts/regen_OIB_mosaics.sh", "scripts/proc_pgc_dem.sh", "scripts/get_pgc_fullres.sh", "scripts/get_pgc_2res.sh"]
