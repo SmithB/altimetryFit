@@ -15,19 +15,30 @@ import json
 ## Is this a good place to park the code for making the PGC url dictionary?
 
 
+def pgc_base_name(filename):
+    """
+    The PGC name of a strip DEM file: the 2-m strip name, up to the segment
+    number (e.g. SETSM_s2s041_WV01_20200213_{id1}_{id2}_2m_lsf_seg1 for
+    SETSM_s2s041_WV01_20200213_{id1}_{id2}_32m_lsf_seg1_dem_filt.tif)
+    """
+    pgc_re = re.compile(r'(SETSM_.*_)\d+m(.*_seg\d+)')
+    return '2m'.join(list(pgc_re.search(os.path.basename(filename)).groups()))
+
+
+def meta_filename(filename):
+    """where the PGC metadata (json) of a strip DEM file are saved: the meta directory next to the file's directory"""
+    return os.path.join(os.path.dirname(os.path.dirname(filename)), 'meta', pgc_base_name(filename) + '.json')
+
+
 def get_pgc_url(filename, pgc_url_file):
     """Get the base url for a file at PGC."""
-    # old:
-    #pgc_re=re.compile('(SETSM_.*_)\d+m(_lsf_seg\d+)')
-    #new:
-    pgc_re=re.compile('(SETSM_.*_)\d+m(.*_seg\d+)')
-    pgc_base='2m'.join(list(pgc_re.search(os.path.basename(filename)).groups()))
-    #print(pgc_base)
+    pgc_base = pgc_base_name(filename)
 
+    # the url ends with the PGC name (a substring test would match seg1 to seg10)
     pgc_url=None
     with open(pgc_url_file,'r') as fh:
         for line in fh:
-            if pgc_base in line:
+            if pgc_base in line and line.rstrip().endswith('/' + pgc_base):
                 pgc_url=line.rstrip()
                 break
 
@@ -52,9 +63,7 @@ def download_pgc(filename, pgc_url, extension, file_type='.tif'):
 def get_meta_from_json(filename, pgc_url):
     """Get the metadata for the filename from the pcg json file."""
 
-    pgc_re=re.compile('(SETSM_.*_)\d+m(.*_seg\d+)')
-    file_2m='2m'.join(list(pgc_re.search(os.path.basename(filename)).groups()))
-    meta_file=os.path.join(os.path.dirname(os.path.dirname(filename)), 'meta', file_2m+'.json')
+    meta_file = meta_filename(filename)
 
     if os.path.isfile(meta_file):
         with open(meta_file,'r') as fh:

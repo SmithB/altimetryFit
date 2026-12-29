@@ -224,7 +224,9 @@ def read_optical_data(xy0, W, hemisphere=1, GI_files=None, \
               xy_bias_file=None,
               no_decimation_mask=None,
               lagrangian_frame=None,
-              read_DEM_shift_estimates=False):
+              read_DEM_shift_estimates=False,
+              DEM_block_screen=None,
+              DEM_bias_models=None):
     """
     Read laser-altimetry and DEM data from geoIndex files.
 
@@ -296,6 +298,13 @@ def read_optical_data(xy0, W, hemisphere=1, GI_files=None, \
         skip DEMs whose estimates fail the tests in
         read_DEM_data.apply_DEM_metadata, and apply the estimated shift and
         tilt to the others.  The default is False (DEMs are used as they are).
+    DEM_block_screen: altimetryFit.DEM_block_stats.DEMBlockScreen, optional
+        If given, the DEM data in blocks where the DEM's misfit to ICESat-2
+        fails the screen's tests are removed (see read_DEM_data).
+    DEM_bias_models: altimetryFit.DEM_bias_tables.DEMBiasModels, optional
+        If given, each DEM's bias from fit_DEM_bias's models tables (plane +
+        jitter + stripe) is subtracted from its data (see
+        read_DEM_data.apply_DEM_bias_models).
 
     Returns
     -------
@@ -420,7 +429,9 @@ def read_optical_data(xy0, W, hemisphere=1, GI_files=None, \
                             year_offset=year_offset,
                             no_decimation_mask=no_decimation_mask,
                             lagrangian_frame=lagrangian_frame,
-                            read_shift_estimates=read_DEM_shift_estimates)
+                            read_shift_estimates=read_DEM_shift_estimates,
+                            DEM_block_screen=DEM_block_screen,
+                            DEM_bias_models=DEM_bias_models)
         if D_DEM is not None:
             D += D_DEM
     if len(D)==0:

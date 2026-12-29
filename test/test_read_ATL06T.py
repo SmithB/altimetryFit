@@ -101,7 +101,10 @@ def test_read_ATL06T(database):
     assert np.all(np.abs(D.h_li[i] - cols['h_li'][inside][j]) <= 2.**-11)
     assert np.all(np.abs(D.x_atc[i] - cols['x_atc'][inside][j]) <= 2.**-11)
     assert np.array_equal(D.delta_time[i], cols['delta_time'][inside][j])
-    assert np.all(D.cycle_number == CYCLE) and np.all(D.valid == 1)
+    assert np.all(D.cycle_number == CYCLE)
+    # other fields, on request
+    D, _ = r2.read_ATL06T(XY0, W, root, fields=['h_li', 'valid', 'y_atc'])
+    assert set(D.fields) == {'x', 'y', 'h_li', 'valid', 'y_atc'} and np.all(D.valid == 1)
     # outside the time range: nothing
     D, _ = r2.read_ATL06T(XY0, W, root, t_range=[2022., 2023.])
     assert D is None
@@ -129,11 +132,104 @@ def test_read_ICESat2_matches_tile_fields(database):
         D_tile = r2.read_ICESat2(XY0, W, ['/IS2/cycle_11/GeoIndex.h5'], **kw)
     finally:
         pc.geoIndex = orig
-    assert len(D_db) == len(D_tile) == 2
-    for a, b in zip(D_db, D_tile):
-        assert a.size == b.size > 0
-        for f in ['x', 'y', 'z', 'time', 'sigma', 'sigma_corr', 'rgt', 'cycle']:
-            assert np.allclose(getattr(a, f), getattr(b, f), equal_nan=True), f
+    # one object, holding the two tracks (beams) in turn, each in along-track order
+    assert len(D_db) == len(D_tile) == 1
+    a, b = D_db[0], D_tile[0]
+    assert a.size == b.size > 0 and a.fields == b.fields
+    for f in a.fields:
+        assert np.allclose(getattr(a, f), getattr(b, f), equal_nan=True), f
+    assert set(a.LR) == {0, 1} and np.all(np.diff(a.LR) >= 0)
+    for lr in (0, 1):
+        assert np.all(np.diff(a.delta_time[a.LR == lr]) > 0)
+        assert np.unique(a.sigma_corr[a.LR == lr]).size == 1
+
+
+def test_read_and_output_fields():
+    '''the fields read_ICESat2 reads and returns, for its fields argument and the edits it makes'''
+    old_output = ['x', 'y', 'z', 'time', 'delta_time', 'sigma', 'sigma_corr', 'sigma_corr_base', 'rgt', 'cycle',
+                  'spot', 'sensor', 'BP', 'LR', 'ref_coelv', 'ref_azimuth', 'seg_azimuth', 'h_li']
+    assert r2.ICESat2_output_fields() == old_output
+    assert r2.ICESat2_output_fields([]) == [f for f in old_output if f not in r2.ATL06_DEFAULT_FIELDS]
+    assert r2.ICESat2_output_fields(['tide_ocean', 'spot', 'h_li']) == \
+        [f for f in old_output if f not in ['ref_coelv', 'ref_azimuth', 'seg_azimuth']] + ['tide_ocean']
+    assert r2.ICESat2_read_fields([]) == r2.ATL06_EDIT_FIELDS
+    every = r2.ICESat2_read_fields(None, cplx_accept_threshold=0.25, blockmedian_scale=100., remove_overlap=True)
+    assert every == r2.ATL06_EDIT_FIELDS + r2.ATL06_CPLX_FIELDS + ['x_atc', 'segment_id'] + r2.ATL06_DEFAULT_FIELDS
+    assert r2.ICESat2_read_fields(['x_atc', 'tide_ocean', 'h_li'], blockmedian_scale=100.) == \
+        r2.ATL06_EDIT_FIELDS + ['x_atc', 'tide_ocean']
+    # the fields read before 2026-12-17, less those it never used
+    assert set(r2.ATL06T_FIELDS) == set(r2.ATL06_EDIT_FIELDS + r2.ATL06_CPLX_FIELDS + ['x_atc']
+                                        + r2.ATL06_DEFAULT_FIELDS)
+    assert not {'segment_id', 'sigma_geo_h', 'tide_ocean', 'valid'} & set(r2.ATL06T_FIELDS)
+    assert r2.ATL06_field_dict(['h_li', 'x_atc', 'tide_ocean', 'y_atc']) == \
+        {None: ['h_li'], 'ground_track': ['x_atc', 'y_atc'], 'geophysical': ['tide_ocean']}
+    with pytest.raises(ValueError, match='not_a_field'):
+        r2.ATL06_field_dict(['h_li', 'not_a_field'])
+
+
+def test_read_ICESat2_fields(database, monkeypatch):
+    '''read_ICESat2 with fields: the same data, with only the requested fields read and returned'''
+    root, _ = database
+    W = {'x': 18000., 'y': 18000.}
+    kw = dict(cplx_accept_threshold=0.25, blockmedian_scale=100., t_range=[2021., 2022.])
+    read = []
+    orig = r2.read_ATL06T
+
+    def read_ATL06T(*args, **kwargs):
+        read.append(kwargs['fields'])
+        return orig(*args, **kwargs)
+    monkeypatch.setattr(r2, 'read_ATL06T', read_ATL06T)
+    D_def = r2.read_ICESat2(XY0, W, [], archive=root, **kw)
+    D_none = r2.read_ICESat2(XY0, W, [], archive=root, fields=[], **kw)
+    D_more = r2.read_ICESat2(XY0, W, [], archive=root, fields=['y_atc', 'spot'], **kw)
+    assert read == [r2.ATL06T_FIELDS, r2.ATL06_EDIT_FIELDS + r2.ATL06_CPLX_FIELDS + ['x_atc'],
+                    r2.ATL06_EDIT_FIELDS + r2.ATL06_CPLX_FIELDS + ['x_atc', 'y_atc', 'spot']]
+    assert len(D_def) == len(D_none) == len(D_more) == 1
+    for a, b, c in zip(D_def, D_none, D_more):
+        assert a.fields == r2.ICESat2_output_fields()
+        assert b.fields == r2.ICESat2_output_fields([])
+        assert c.fields == r2.ICESat2_output_fields(['y_atc', 'spot'])
+        assert a.size == b.size == c.size > 0
+        for f in b.fields:
+            assert np.array_equal(getattr(a, f), getattr(b, f), equal_nan=True), f
+            assert np.array_equal(getattr(a, f), getattr(c, f), equal_nan=True), f
+        assert np.array_equal(a.spot, c.spot) and np.all(np.isfinite(c.y_atc))
+
+
+def test_read_ICESat2_tile_fields(database):
+    '''the tile reader is asked for the read fields and the positions; a granule reader for them by group'''
+    root, _ = database
+    W = {'x': 18000., 'y': 18000.}
+    D_ref, _ = r2.read_ATL06T(XY0, W, root, fields=r2.ATL06T_FIELDS + ['tide_ocean'])
+    asked = []
+
+    class Asked(Exception):
+        pass
+
+    class FakeIndex:
+        def from_file(self, f):
+            return self
+
+        def query_xy(self, xy, fields=None):
+            asked.append(fields)
+            if isinstance(fields, dict):
+                raise Asked()       # a granule read: only the request is checked
+            return [D_ref]
+
+    orig = pc.geoIndex
+    pc.geoIndex = FakeIndex
+    try:
+        kw = dict(cplx_accept_threshold=0., blockmedian_scale=None, t_range=[2021., 2022.])
+        D = r2.read_ICESat2(XY0, W, ['/IS2/cycle_11/GeoIndex.h5'], fields=['tide_ocean'], **kw)
+        with pytest.raises(Asked):
+            r2.read_ICESat2(XY0, W, ['/IS2/cycle_11/GeoIndex.h5'], tiled=False, fields=[], **kw)
+        with pytest.raises(ValueError, match='not_a_field'):
+            r2.read_ICESat2(XY0, W, ['/IS2/cycle_11/GeoIndex.h5'], tiled=False, fields=['not_a_field'], **kw)
+    finally:
+        pc.geoIndex = orig
+    assert asked[0] == r2.ATL06_EDIT_FIELDS + ['tide_ocean', 'latitude', 'longitude', 'x', 'y']
+    assert asked[1] == r2.ATL06_field_dict(r2.ATL06_EDIT_FIELDS + ['latitude', 'longitude'])
+    assert all(Di.fields == r2.ICESat2_output_fields(['tide_ocean']) for Di in D)
 
 
 def test_tiles_and_database_together_are_refused(database):
@@ -286,3 +382,27 @@ def test_fit_DEM_bias_footprint(database, release):
     r_box = fdb.compute_residuals(D_box, DEM)
     assert r_fp.size == r_box.size > 0
     assert np.allclose(np.sort(r_fp.r0), np.sort(r_box.r0))
+
+
+def test_fit_DEM_bias_union_read(database, release):
+    '''one read over the union of two DEMs' regions gives each DEM the data of a read of its own region'''
+    fdb = importlib.import_module('altimetryFit.fit_DEM_bias')
+    # the tracks cross the west half (the DEM data) between y = XY0[1] -+ 2.7 km: split it at y = XY0[1]
+    DEMs = []
+    for keep_north in (False, True):
+        DEM = _half_DEM()
+        DEM.z[(DEM.y > XY0[1]) != keep_north, :] = np.nan
+        DEMs.append(DEM)
+    sources = fdb.ICESat2_sources(ATL06T=release, hemisphere=1)
+    regions = [fdb.DEM_read_region(DEM) for DEM in DEMs]
+    D_union = fdb.read_ICESat2_for_regions(regions, [2019.9, 2022.9], sources)
+    for DEM, region in zip(DEMs, regions):
+        D_one = fdb.read_ICESat2_for_regions([region], [2019.9, 2022.9], sources)
+        D_sub = D_union[fdb.in_region(D_union, region)]
+        # in the footprints' margins, beyond the DEMs' data, a blockmedian of the union can pool segments of both
+        # regions; on the DEM's data (where the residuals are) the two reads agree
+        r_one = fdb.compute_residuals(D_one, DEM)
+        r_sub = fdb.compute_residuals(D_sub, DEM)
+        assert r_sub.size == r_one.size > 0
+        for field in ['r0', 'time', 'x', 'y']:
+            assert np.allclose(np.sort(getattr(r_sub, field)), np.sort(getattr(r_one, field)))
