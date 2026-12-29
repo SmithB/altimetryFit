@@ -513,6 +513,7 @@ def fit_altimetry(xy0=None, Width=4e4, \
             DEM_block_RDE_rel_floor=0.5,\
             DEM_block_rel_N_others=2,\
             DEM_block_RDE_field='RDE',\
+            DEM_bias_tables=None,\
             water_mask_threshold=None, \
             bm_scale=None,
             N_target=None,\
@@ -808,6 +809,9 @@ def fit_altimetry(xy0=None, Width=4e4, \
     if lagrangian_frame is not None:
         # the positions at the lagrangian epoch (see lagrangianFrame.assign_epoch_xy)
         default_data_fields += ['x_epoch', 'y_epoch']
+    if DEM_bias_tables is not None:
+        # the fit_DEM_bias bias subtracted from each DEM datum (NaN for the other data)
+        default_data_fields += ['DEM_bias_corr']
     data_scale_fields = None
     if DEM_slope_bias_scale is not None and slope_bias_from_z0 is not None:
         raise ValueError('use either DEM_slope_bias_scale (slopes from a DEM file) or slope_bias_from_z0 (slopes from the fit), not both')
@@ -876,6 +880,15 @@ def fit_altimetry(xy0=None, Width=4e4, \
                                               rel_N_others=DEM_block_rel_N_others,
                                               RDE_field=DEM_block_RDE_field,
                                               bounds=read_bounds, VERBOSE=verbose)
+        DEM_bias_models = None
+        if DEM_bias_tables is not None and len(DEM_bias_tables) > 0:
+            # opt-in: subtract each DEM's bias from fit_DEM_bias's models tables (plane + jitter + stripe)
+            from altimetryFit.DEM_bias_tables import DEMBiasModels
+            models_bounds = [[this_xy0[0] - this_W['x']/2, this_xy0[0] + this_W['x']/2],
+                             [this_xy0[1] - this_W['y']/2, this_xy0[1] + this_W['y']/2]]
+            DEM_bias_models = DEMBiasModels(DEM_bias_tables, bounds=models_bounds)
+            if verbose:
+                print(f'fit_altimetry: {len(DEM_bias_models.models)} DEM bias models from {DEM_bias_tables}')
         D, sensor_dict, DEM_meta_dict = read_optical_data(\
                                 this_xy0, this_W,\
                                 GI_files=GI_files, \
@@ -898,6 +911,7 @@ def fit_altimetry(xy0=None, Width=4e4, \
                                 hemisphere=hemisphere,
                                 problem_DEM_files=problem_DEM_files,
                                 DEM_block_screen=DEM_block_screen,
+                                DEM_bias_models=DEM_bias_models,
                                 seg_diff_tol=seg_diff_tol,
                                 xy_bias_file=xy_bias_file,
                                 no_decimation_mask=no_decimation_mask_file,
@@ -1379,6 +1393,7 @@ def parse_inputs(argv):
     parser.add_argument('--DEM_block_RDE_rel_max', type=float, help='DEM block screen: remove DEM data in blocks where the RDE is larger than this times the median RDE of the other DEMs (from other dates) in the same block, and larger than --DEM_block_RDE_rel_floor')
     parser.add_argument('--DEM_block_RDE_rel_floor', type=float, default=0.5, help='DEM block screen: the relative test removes only blocks with RDE larger than this (m)')
     parser.add_argument('--DEM_block_RDE_field', type=str, default='RDE', help="DEM block screen: the RDE column tested: RDE (the default: the RDE after the fit of each DEM's bias, in fit_DEM_bias's blocks tables) or RDE_0 (about an offset and a rate in each block: DEM_block_stats.py tables)")
+    parser.add_argument('--DEM_bias_tables', type=str, help="opt-in: subtract each DEM's bias (plane + jitter + stripe; not its dh/dt) from fit_DEM_bias.py's models tables (GeoParquet, per-job or merged; comma separated, wildcards allowed) from its data when the DEMs are read, before decimation.  DEMs without a fitted model are used as they are.  The subtracted bias is kept in /data as DEM_bias_corr.  Runs that reread saved data (--reread_file, -c) do not read DEMs, so their data keep the correction of the fit they read")
     parser.add_argument('--DEM_block_rel_N_others', type=int, default=2, help='DEM block screen: the relative test needs at least this many other DEMs (from other dates) in the block')
     parser.add_argument('--map_dir','-m', type=path)
     parser.add_argument('--firn_directory', type=path, help='directory containing firn model')
@@ -1727,6 +1742,7 @@ def main(argv=None):
             DEM_block_RDE_rel_floor=args.DEM_block_RDE_rel_floor,\
             DEM_block_rel_N_others=args.DEM_block_rel_N_others,\
             DEM_block_RDE_field=args.DEM_block_RDE_field,\
+            DEM_bias_tables=args.DEM_bias_tables,\
             hemisphere=args.Hemisphere, \
             reread_dirs=args.reread_dirs, \
             out_name=args.out_name, \

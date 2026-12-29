@@ -179,6 +179,37 @@ def test_classify_and_tides_on_both_sides(monkeypatch):
     assert np.all(D2.x < X0 - 2000.)
 
 
+def test_tide_outside_the_adjustment_grid(monkeypatch, tmp_path):
+    '''
+    Floating points beyond the tide-adjustment grid (as South Georgia is beyond the Antarctic grid) get the
+    unadjusted tide; apply_tides's read of the grid where it has no nodes raised an IndexError.
+    '''
+    at = importlib.import_module('altimetryFit.apply_tides')
+    adj_file = str(tmp_path / 'adj.h5')
+    xg, yg = np.arange(0., 10001., 200.), np.arange(0., 10001., 200.)
+    pc.grid.data().from_dict({'x': xg, 'y': yg, 'tide_adj_scale': np.full((yg.size, xg.size), 0.5)}).to_h5(adj_file)
+
+    def fake_apply_tides(D, xy0, W, tide_adjustment=False, tide_adjustment_file=None, **kwargs):
+        tide = np.ones(D.size)
+        if tide_adjustment:
+            # the read apply_tides makes
+            G = pc.grid.data().from_file(tide_adjustment_file, file_format='h5',
+                                         field_mapping=dict(z='tide_adj_scale'),
+                                         bounds=[np.array([-0.6, 0.6])*W + xy0[0], np.array([-0.6, 0.6])*W + xy0[1]])
+            tide *= G.interp(D.x, D.y)
+        D.z -= tide
+        return D
+    monkeypatch.setattr(at, 'apply_tides', fake_apply_tides)
+    args = {'tide_model': 'fake', 'tide_adjustment_file': adj_file}
+    off = np.array([50000., 52000.]), np.array([90000., 91000.])
+    on = np.array([3000., 4000.]), np.array([5000., 6000.])
+    # all off the grid, with a scalar time (as for the DEM's tide)
+    assert np.allclose(fdb.tide_correction(*off, 2021.0, args), 1.)
+    assert np.allclose(fdb.tide_correction(*on, 2021.0, args), 0.5)
+    x, y = np.r_[on[0], off[0]], np.r_[on[1], off[1]]
+    assert np.allclose(fdb.tide_correction(x, y, np.full(4, 2021.0), args), [0.5, 0.5, 1., 1.])
+
+
 def test_surface_fractions():
     DEM = _DEM()
     f = fdb.DEM_surface_fractions(DEM, _FakeMask())

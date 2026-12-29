@@ -252,3 +252,27 @@ def test_reader_and_export(monkeypatch, tmp_path):
 
 def row_origin(M, DEM_file):
     return np.asarray(M.row(DEM_file).xform_origin)
+
+
+def test_apply_DEM_bias_models(monkeypatch, tmp_path):
+    '''read_DEM_data's opt-in correction: z - bias for DEMs with a model (any resolution), unchanged without one'''
+    from altimetryFit.read_DEM_data import apply_DEM_bias_models
+    files = _group(monkeypatch, tmp_path)
+    out_dir = str(tmp_path / 'run')
+    fdb.fit_DEM_group(files, out_dir, 'g5', hemisphere=-1, sigma_corr=0.1)
+    M = tables.DEMBiasModels(os.path.join(out_dir, 'models', '*.parquet'))
+    rng = np.random.default_rng(2)
+    D = []
+    for f in [files[0].replace('_32m_', '_16m_'), files[1], NAME.format(k=7)]:
+        x = syn.X0 + rng.uniform(-4000., 4000., 50)
+        y = syn.Y0 + rng.uniform(-15000., 15000., 50)
+        Di = pc.data().from_dict({'x': x, 'y': y, 'z': np.full(50, 1000.)})
+        Di.filename = f
+        D.append(Di)
+    n_corrected, no_model = apply_DEM_bias_models(D, M)
+    assert n_corrected == 2 and no_model == [NAME.format(k=7)]
+    for Di in D[:2]:
+        bias = M.bias(Di.filename, Di.x, Di.y)
+        assert np.all(np.isfinite(bias)) and np.std(bias) > 0
+        assert np.allclose(Di.DEM_bias_corr, bias) and np.allclose(Di.z, 1000. - bias)
+    assert np.all(D[2].z == 1000.) and np.all(D[2].DEM_bias_corr == 0)

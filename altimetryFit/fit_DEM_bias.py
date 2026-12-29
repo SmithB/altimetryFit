@@ -391,18 +391,47 @@ def DEM_surface_fractions(DEM, mask, decimate=4):
             'ocean': float(np.mean(ocean))}
 
 
+_GRID_EXTENTS = {}
+
+
+def h5_grid_extent(grid_file):
+    """the (x, y) ranges of the nodes of an h5 grid with x and y datasets (cached by file)"""
+    if grid_file not in _GRID_EXTENTS:
+        with h5py.File(grid_file, 'r') as h5f:
+            x, y = np.asarray(h5f['x']), np.asarray(h5f['y'])
+        _GRID_EXTENTS[grid_file] = ((float(np.min(x)), float(np.max(x))), (float(np.min(y)), float(np.max(y))))
+    return _GRID_EXTENTS[grid_file]
+
+
 def tide_correction(x, y, t, tide_args, hemisphere=1):
     """
     The ocean tide (m) at points x, y at times t (decimal years), with the
     flexure adjustment if tide_args has one: apply_tides on points that are
     all treated as floating.  tide_args: dict with tide_model,
-    tide_directory, and optionally tide_adjustment_file.
+    tide_directory, and optionally tide_adjustment_file (an h5 grid).
+    Points outside the adjustment grid (floating ice that the class mask
+    has beyond the grid's extent, e.g. the glaciers of South Georgia and
+    the South Sandwich Islands for the Antarctic grid) get the tide
+    without the adjustment: apply_tides cannot read the grid where it has
+    no nodes.
     """
     from altimetryFit.apply_tides import apply_tides
     if len(x) == 0:
         return np.zeros(0)
-    D = pc.data().from_dict({'x': np.asarray(x, dtype=float), 'y': np.asarray(y, dtype=float),
-                             'time': np.asarray(t, dtype=float) + np.zeros(len(x)), 'z': np.zeros(len(x))})
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    t = np.asarray(t, dtype=float) + np.zeros(len(x))
+    adj_file = tide_args.get('tide_adjustment_file')
+    if adj_file is not None:
+        XRa, YRa = h5_grid_extent(adj_file)
+        on_grid = (x >= XRa[0]) & (x <= XRa[1]) & (y >= YRa[0]) & (y <= YRa[1])
+        if not np.all(on_grid):
+            tide = np.zeros(len(x))
+            tide[~on_grid] = tide_correction(x[~on_grid], y[~on_grid], t[~on_grid],
+                                             {**tide_args, 'tide_adjustment_file': None}, hemisphere=hemisphere)
+            if np.any(on_grid):
+                tide[on_grid] = tide_correction(x[on_grid], y[on_grid], t[on_grid], tide_args, hemisphere=hemisphere)
+            return tide
+    D = pc.data().from_dict({'x': x, 'y': y, 'time': t, 'z': np.zeros(len(x))})
     XR = [np.min(D.x) - 1000., np.max(D.x) + 1000.]
     YR = [np.min(D.y) - 1000., np.max(D.y) + 1000.]
     # every point is treated as floating (they were classified with the class mask)
