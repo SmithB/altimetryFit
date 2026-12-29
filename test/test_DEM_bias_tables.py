@@ -276,3 +276,94 @@ def test_apply_DEM_bias_models(monkeypatch, tmp_path):
         assert np.all(np.isfinite(bias)) and np.std(bias) > 0
         assert np.allclose(Di.DEM_bias_corr, bias) and np.allclose(Di.z, 1000. - bias)
     assert np.all(D[2].z == 1000.) and np.all(D[2].DEM_bias_corr == 0)
+
+
+def test_hilbert_index():
+    '''the Hilbert index visits every cell of the grid once, moving to a neighboring cell at each step'''
+    order = 4
+    ix, iy = [val.ravel() for val in np.meshgrid(np.arange(2**order), np.arange(2**order))]
+    d = tables.hilbert_index(ix, iy, order=order)
+    assert np.array_equal(np.sort(d), np.arange(4**order))
+    path = np.argsort(d)
+    assert np.all(np.abs(np.diff(ix[path])) + np.abs(np.diff(iy[path])) == 1)
+    # rows without bounds sort last
+    s = tables.spatial_index(np.array([0., np.nan, 10.]), np.array([0., np.nan, 0.]),
+                             np.array([1., np.nan, 11.]), np.array([1., np.nan, 1.]))
+    assert s[1] == np.iinfo(np.int64).max and s[0] < s[1] and s[2] < s[1]
+
+
+def _merge_run(monkeypatch, tmp_path):
+    '''two finished jobs (one DEM; one DEM and one without data) and a groups file listing a third group'''
+    files = _group(monkeypatch, tmp_path)
+    run_dir = str(tmp_path / 'run')
+    fdb.fit_DEM_group(files[:1], run_dir, 'T_g0', hemisphere=-1, sigma_corr=0.1)
+    fdb.fit_DEM_group(files[1:], run_dir, 'T_g1', hemisphere=-1, sigma_corr=0.1)
+    pd.DataFrame({'group': ['T_g0', 'T_g1', 'T_g2']}).to_parquet(os.path.join(run_dir, 'groups.parquet'))
+    return files, run_dir
+
+
+def test_merge_run(monkeypatch, tmp_path):
+    files, run_dir = _merge_run(monkeypatch, tmp_path)
+    out = tables.merge_run(run_dir, 'T', row_group_size={'models': 1, 'blocks': 2})
+    assert out == tables.merged_files(run_dir, 'T')
+    assert out['models'] == os.path.join(run_dir, 'T_models.parquet')
+    for name, schema in tables.MERGED_TABLES.items():
+        merged = pq.read_table(out[name])
+        jobs = pq.read_table([os.path.join(run_dir, name, f'T_g{k}.parquet') for k in range(2)], schema=schema)
+        assert merged.schema.names == schema.names and merged.num_rows == jobs.num_rows
+        # the same rows, sorted spatially, in row groups of the size asked for
+        cols = ['key'] if name == 'models' else ['key', 'xmin', 'ymin']
+        a = merged.to_pandas().sort_values(cols).reset_index(drop=True)
+        b = jobs.to_pandas().sort_values(cols).reset_index(drop=True)
+        pd.testing.assert_frame_equal(a, b)
+        s = tables.spatial_index(*[merged[col].to_numpy(zero_copy_only=False) for col in ['xmin', 'ymin', 'xmax', 'ymax']])
+        assert np.all(np.diff(s) >= 0)
+        assert pq.ParquetFile(out[name]).metadata.num_row_groups == int(np.ceil(merged.num_rows/(1 if name == 'models' else 2)))
+        meta = json.loads(pq.read_schema(out[name]).metadata[b'fit_DEM_bias'])
+        assert meta['sign_convention'] == tables.SIGN_CONVENTION and 'group' not in meta
+        assert 'group' not in meta['varying'] and meta['fit_params']['sigma_corr'] == 0.1
+        assert meta['merged']['n_jobs'] == 2 and meta['merged']['groups_without_tables'] == ['T_g2']
+        geo = json.loads(pq.read_schema(out[name]).metadata[b'geo'])
+        assert geo['columns']['geometry']['crs']['id']['code'] == 3031
+    # the DEM without data has no bounds: it is last
+    models = pd.read_parquet(out['models'])
+    assert models.status.iloc[-1] == 'no_data' and np.isnan(models.xmin.iloc[-1])
+    # readers give the same models from the merged file as from the per-job files, also within bounds
+    jobs_glob = os.path.join(run_dir, 'models', '*.parquet')
+    for bounds in [None, [[models.xmin[0] + 100., models.xmin[0] + 500.], [models.ymin[0] + 100., models.ymin[0] + 500.]]]:
+        a = tables.read_models(out['models'], bounds=bounds).sort_values('key').reset_index(drop=True)
+        b = tables.read_models(jobs_glob, bounds=bounds).sort_values('key').reset_index(drop=True)
+        pd.testing.assert_frame_equal(a, b)
+    assert len(tables.read_models(out['models'], bounds=bounds)) == 1
+    M = tables.DEMBiasModels(out['models'])
+    x, y = models.xmin[0] + np.array([600., 900.]), models.ymin[0] + np.array([700., 1500.])
+    assert np.allclose(M.bias(files[0], x, y), tables.DEMBiasModels(jobs_glob).bias(files[0], x, y))
+    # the block screen reads the merged blocks file
+    from altimetryFit.DEM_block_stats import DEMBlockScreen
+    for kw in [{}, {'bounds': bounds}]:
+        a = DEMBlockScreen(out['blocks'], RDE_max=1.e-6, N_min=1, **kw)
+        b = DEMBlockScreen(os.path.join(run_dir, 'blocks', '*.parquet'), RDE_max=1.e-6, N_min=1, **kw)
+        assert a.bad == b.bad and len(a.bad) > 0
+
+
+def test_merge_run_checks(monkeypatch, tmp_path):
+    files, run_dir = _merge_run(monkeypatch, tmp_path)
+    out = tables.merge_run(run_dir, 'T')
+    with pytest.raises(FileExistsError):
+        tables.merge_run(run_dir, 'T')
+    # a job with a blocks file and no models file is left out (and recorded); the command line merges
+    import shutil
+    shutil.copy(os.path.join(run_dir, 'blocks', 'T_g0.parquet'), os.path.join(run_dir, 'blocks', 'T_g3.parquet'))
+    out_dir = str(tmp_path / 'merged')
+    assert tables.main(['merge', run_dir, '--region', 'T', '--out_dir', out_dir]) == 0
+    meta = json.loads(pq.read_schema(os.path.join(out_dir, 'T_blocks.parquet')).metadata[b'fit_DEM_bias'])
+    assert meta['merged']['unfinished_jobs_left_out'] == ['T_g3']
+    assert pq.read_table(os.path.join(out_dir, 'T_blocks.parquet')).num_rows == pq.read_table(out['blocks']).num_rows
+    # a DEM in two jobs is an error
+    shutil.copy(os.path.join(run_dir, 'models', 'T_g0.parquet'), os.path.join(run_dir, 'models', 'T_g3.parquet'))
+    with pytest.raises(ValueError, match='more than one'):
+        tables.merge_run(run_dir, 'T', overwrite=True)
+    # so is a models file without its blocks file
+    os.remove(os.path.join(run_dir, 'blocks', 'T_g3.parquet'))
+    with pytest.raises(ValueError, match='no blocks file'):
+        tables.merge_run(run_dir, 'T', overwrite=True)

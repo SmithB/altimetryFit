@@ -19,6 +19,14 @@ models and blocks files are GeoParquet (polygons in the polar stereographic
 projection of the hemisphere: EPSG 3413 or 3031), with fixed schemas
 (MODEL_SCHEMA, BLOCK_SCHEMA) so the files of every job can be merged.
 
+merge_run (DEM_bias_tables.py merge run_dir --region R) merges a run's
+finished jobs into <region>_models.parquet and <region>_blocks.parquet
+(merged_files), with the same schemas, sorted spatially (spatial_index) in
+row groups that cover small areas, so reads limited to a tile's bounds
+(read_models, DEMBiasModels) skip most of the file.  (DEMBlockScreen reads
+its columns of the whole file, then selects the tile's blocks: about 0.4 s
+for the AA blocks file.)
+
 Sign (SIGN_CONVENTION): the bias (jitter, stripe, plane) is DEM - surface,
 altimetryFit's convention (fit_altimetry's jitter_bias: DEM = surface +
 bias), so the corrected DEM is DEM - bias.  The fit estimates it from
@@ -458,8 +466,11 @@ def geo_metadata(epsg, geometry_types):
                                      'crs': CRS.from_epsg(epsg).to_json_dict()}}}
 
 
-def write_parquet(table, out_file, metadata=None):
-    """write a pyarrow table under a temporary name, then rename it.  metadata: dict of JSON-able values"""
+def write_parquet(table, out_file, metadata=None, row_group_size=None):
+    """
+    write a pyarrow table under a temporary name, then rename it.  metadata: dict of JSON-able values;
+    row_group_size: rows per row group (default pyarrow's)
+    """
     if metadata is not None:
         meta = dict(table.schema.metadata or {})
         meta.update({key.encode(): json.dumps(val).encode() for key, val in metadata.items()})
@@ -468,7 +479,7 @@ def write_parquet(table, out_file, metadata=None):
     tmp_file = os.path.join(os.path.dirname(os.path.abspath(out_file)),
                             f'.{os.path.basename(out_file)}.{os.getpid()}.tmp')
     try:
-        pq.write_table(table, tmp_file)
+        pq.write_table(table, tmp_file, row_group_size=row_group_size)
         os.replace(tmp_file, out_file)
     finally:
         if os.path.exists(tmp_file):
@@ -500,14 +511,206 @@ def write_job(out_dir, group, model_rows, block_rows_, point_tables=None, hemisp
     return written
 
 
+def hilbert_index(ix, iy, order=16):
+    """
+    The index along a Hilbert curve of the cells (ix, iy) of a 2**order by
+    2**order grid (integers, 0 <= ix, iy < 2**order).  Consecutive indices
+    are neighboring cells, so cells close together on the curve are close
+    together in space.
+    """
+    x = np.array(ix, dtype=np.int64)
+    y = np.array(iy, dtype=np.int64)
+    n = np.int64(1) << order
+    d = np.zeros(x.shape, dtype=np.int64)
+    s = n >> 1
+    while s > 0:
+        rx = ((x & s) > 0).astype(np.int64)
+        ry = ((y & s) > 0).astype(np.int64)
+        d += s*s*((3*rx) ^ ry)
+        # rotate the quadrant so the curve's sub-curves join up
+        flip = (ry == 0) & (rx == 1)
+        x[flip] = n - 1 - x[flip]
+        y[flip] = n - 1 - y[flip]
+        swap = ry == 0
+        tmp = x[swap].copy()
+        x[swap] = y[swap]
+        y[swap] = tmp
+        s >>= 1
+    return d
+
+
+def spatial_index(xmin, ymin, xmax, ymax, order=16):
+    """
+    The sort key of a spatially sorted table: the Hilbert index (on a
+    2**order grid over the extent of all the rows) of the center of each
+    row's bounds.  Rows without bounds get the largest int64, so they sort
+    last.
+    """
+    xc = (np.asarray(xmin, dtype=float) + np.asarray(xmax, dtype=float))/2
+    yc = (np.asarray(ymin, dtype=float) + np.asarray(ymax, dtype=float))/2
+    good = np.isfinite(xc) & np.isfinite(yc)
+    d = np.full(xc.shape, np.iinfo(np.int64).max, dtype=np.int64)
+    if np.any(good):
+        x0, y0 = xc[good].min(), yc[good].min()
+        scale = max(xc[good].max() - x0, yc[good].max() - y0, 1.)
+        n = 1 << order
+        ix = np.clip(np.floor((xc[good] - x0)/scale*n), 0, n - 1).astype(np.int64)
+        iy = np.clip(np.floor((yc[good] - y0)/scale*n), 0, n - 1).astype(np.int64)
+        d[good] = hilbert_index(ix, iy, order=order)
+    return d
+
+
+def _spatial_sort(table):
+    """table's rows sorted by spatial_index, then t_DEM, then key (and, for blocks, the block's corner)"""
+    def col(name):
+        return table[name].to_numpy(zero_copy_only=False)
+    d = spatial_index(col('xmin'), col('ymin'), col('xmax'), col('ymax'))
+    xmin, ymin = [np.nan_to_num(col(name), nan=np.inf) for name in ['xmin', 'ymin']]
+    key = np.array(table['key'].to_pylist(), dtype=str)
+    order = np.lexsort((xmin, ymin, key, np.nan_to_num(col('t_DEM'), nan=np.inf), d))
+    return table.take(order)
+
+
+MERGED_TABLES = {'models': MODEL_SCHEMA, 'blocks': BLOCK_SCHEMA}
+MERGED_ROW_GROUP_SIZE = {'models': 2000, 'blocks': 20000}
+
+
+def merged_files(out_dir, region):
+    """the merged tables of a region: <out_dir>/<region>_models.parquet and <region>_blocks.parquet"""
+    return {table: os.path.join(out_dir, f'{region}_{table}.parquet') for table in MERGED_TABLES}
+
+
+def merge_run(run_dir, region, out_dir=None, overwrite=False, row_group_size=None, VERBOSE=False):
+    """
+    Merge a run's per-job models and blocks tables (run_dir/models/*.parquet,
+    run_dir/blocks/*.parquet) into one file of each per region,
+    <out_dir>/<region>_models.parquet and <region>_blocks.parquet (out_dir
+    defaults to run_dir; merged_files), with the same schemas and GeoParquet
+    metadata.
+
+    Only finished jobs (both files) are merged; a job with a blocks file and
+    no models file was interrupted and is reported and left out.  Groups
+    listed in run_dir/groups.parquet (make_DEM_bias_queue's groups) without
+    tables are reported and recorded.  A DEM key in more than one models
+    file, or a block (key, xmin, ymin) in more than one blocks file, is an
+    error.
+
+    The rows are sorted spatially (spatial_index: the Hilbert index of the
+    center of each row's bounds, then t_DEM and key; models rows without
+    bounds, from DEMs with no outline, last) and written in row groups of
+    row_group_size rows (dict by table, default MERGED_ROW_GROUP_SIZE), so
+    the column statistics of each row group cover a small area and readers
+    that filter on the bounds (read_models, DEMBiasModels) skip most row
+    groups.
+
+    The metadata (key 'fit_DEM_bias') keeps the run information that is the
+    same in every job (sign_convention, fit_params, ...), with the values
+    that differ between jobs other than the group under 'varying', and a
+    'merged' record (source, date, code version, number of jobs and rows,
+    groups without tables, sort order).
+
+    Returns the dict of files written.
+    """
+    import datetime
+    import glob
+    import pyarrow.dataset as ds
+    out_dir = run_dir if out_dir is None else out_dir
+    out_files = merged_files(out_dir, region)
+    if not overwrite:
+        existing = [f for f in out_files.values() if os.path.exists(f)]
+        if existing:
+            raise FileExistsError(f'merge_run: {existing} exist (use overwrite)')
+    sizes = dict(MERGED_ROW_GROUP_SIZE)
+    if row_group_size is not None:
+        sizes.update(row_group_size)
+    groups = {table: {os.path.basename(f)[:-len('.parquet')]: f
+                      for f in glob.glob(os.path.join(run_dir, table, '*.parquet'))} for table in MERGED_TABLES}
+    unfinished = sorted(set(groups['blocks']) - set(groups['models']))
+    no_blocks = sorted(set(groups['models']) - set(groups['blocks']))
+    if no_blocks:
+        raise ValueError(f'merge_run: {len(no_blocks)} groups have a models file and no blocks file, e.g. '
+                         f'{no_blocks[:5]}')
+    done = sorted(groups['models'])
+    if len(done) == 0:
+        raise FileNotFoundError(f'merge_run: no models tables in {run_dir}/models')
+    if unfinished and VERBOSE:
+        print(f'merge_run: left out {len(unfinished)} unfinished jobs (blocks file, no models file): {unfinished[:5]}')
+    without_tables = []
+    groups_file = os.path.join(run_dir, 'groups.parquet')
+    if os.path.isfile(groups_file):
+        import pandas as pd
+        without_tables = sorted(set(pd.read_parquet(groups_file, columns=['group']).group) - set(done))
+        if without_tables and VERBOSE:
+            print(f'merge_run: {len(without_tables)} groups of {groups_file} have no tables: {without_tables[:5]}')
+
+    out = {}
+    for table_name, schema in MERGED_TABLES.items():
+        files = [groups[table_name][group] for group in done]
+        # the run information of every job: what is the same everywhere, and what differs (besides the group)
+        infos, geo = [], None
+        for f in files:
+            meta = pq.read_schema(f).metadata or {}
+            infos.append(json.loads(meta.get(b'fit_DEM_bias', b'{}')))
+            this_geo = json.loads(meta[b'geo'])
+            if geo is None:
+                geo = this_geo
+            elif this_geo['columns']['geometry']['crs'] != geo['columns']['geometry']['crs']:
+                raise ValueError(f'merge_run: {f} has a different CRS from {files[0]}')
+            else:
+                types = set(geo['columns']['geometry']['geometry_types'])
+                types |= set(this_geo['columns']['geometry']['geometry_types'])
+                geo['columns']['geometry']['geometry_types'] = sorted(types)
+        common, varying = {}, {}
+        for key in sorted({key for info in infos for key in info} - {'group'}):
+            vals = {json.dumps(info.get(key), sort_keys=True) for info in infos}
+            if len(vals) == 1:
+                common[key] = infos[0].get(key)
+            else:
+                varying[key] = [json.loads(val) for val in sorted(vals)]
+        table = ds.dataset(files, format='parquet', schema=schema).to_table()
+        unique_cols = ['key'] if table_name == 'models' else ['key', 'xmin', 'ymin']
+        dup = table.group_by(unique_cols).aggregate([('group', 'count')])
+        dup = dup.filter(pa.compute.greater(dup['group_count'], 1))
+        if dup.num_rows > 0:
+            raise ValueError(f'merge_run: {dup.num_rows} {table_name} rows ({unique_cols}) are in more than one '
+                             f'file, e.g. {dup.slice(0, 5).to_pylist()}')
+        table = _spatial_sort(table)
+        bounds = [np.nanmin(table[col].to_numpy(zero_copy_only=False)) for col in ['xmin', 'ymin']] + \
+            [np.nanmax(table[col].to_numpy(zero_copy_only=False)) for col in ['xmax', 'ymax']]
+        geo['columns']['geometry']['bbox'] = [float(val) for val in bounds]
+        merged = {'source': os.path.abspath(run_dir), 'region': region,
+                  'date': datetime.datetime.now().isoformat(timespec='seconds'), 'code': code_version(),
+                  'n_jobs': len(files), 'n_rows': table.num_rows, 'groups_without_tables': without_tables,
+                  'unfinished_jobs_left_out': unfinished,
+                  'sort': 'Hilbert index (order 16, over the extent of the rows) of the center of each row\'s '
+                          'bounds, then t_DEM, key' + (', ymin, xmin' if table_name == 'blocks' else '')
+                          + '; rows without bounds last',
+                  'row_group_size': sizes[table_name]}
+        write_parquet(table, out_files[table_name], row_group_size=sizes[table_name],
+                      metadata={'fit_DEM_bias': {**common, 'varying': varying, 'merged': merged}, 'geo': geo})
+        out[table_name] = out_files[table_name]
+        if VERBOSE:
+            print(f'merge_run: {table.num_rows} {table_name} rows from {len(files)} jobs -> {out_files[table_name]}')
+    return out
+
+
 def main(argv=None):
     import sys
     import argparse
     parser = argparse.ArgumentParser(
         description="Tables of DEM bias fits (fit_DEM_bias.py --out_dir).  export: write DEMs' models from the "
                     "models tables as h5 files (the format of eval_model.read_DEM_biases; DEM - surface) with "
-                    "companion json files (plane, dh/dt, statistics).")
+                    "companion json files (plane, dh/dt, statistics).  merge: merge a run's per-job tables into "
+                    "<region>_models.parquet and <region>_blocks.parquet, sorted spatially.")
     sub = parser.add_subparsers(dest='command', required=True)
+    p_merge = sub.add_parser('merge', help="merge a run's per-job tables into one models and one blocks file")
+    p_merge.add_argument('run_dir', help='the run directory (fit_DEM_bias --out_dir): its models/ and blocks/')
+    p_merge.add_argument('--region', required=True, help='region name, for <region>_models.parquet and '
+                         '<region>_blocks.parquet (e.g. AA, GL)')
+    p_merge.add_argument('--out_dir', help='directory for the merged files (default: run_dir)')
+    p_merge.add_argument('--overwrite', action='store_true', help='replace existing merged files')
+    p_merge.add_argument('--models_row_group_size', type=int, default=MERGED_ROW_GROUP_SIZE['models'])
+    p_merge.add_argument('--blocks_row_group_size', type=int, default=MERGED_ROW_GROUP_SIZE['blocks'])
     p_export = sub.add_parser('export', help="write DEMs' models as h5 and json files")
     p_export.add_argument('models', nargs='+', help='models tables (files or glob patterns)')
     p_export.add_argument('--DEM', action='append', required=True,
@@ -516,6 +719,11 @@ def main(argv=None):
     p_export.add_argument('--out_dir', '-d', default='.',
                           help='output directory, for files named <key>_bias.h5 (default: the current directory)')
     args = parser.parse_args(argv)
+    if args.command == 'merge':
+        merge_run(args.run_dir, args.region, out_dir=args.out_dir, overwrite=args.overwrite,
+                  row_group_size={'models': args.models_row_group_size, 'blocks': args.blocks_row_group_size},
+                  VERBOSE=True)
+        return 0
     if args.command == 'export':
         if args.out_file is not None and len(args.DEM) > 1:
             parser.error('--out_file is for one DEM; use --out_dir')
