@@ -133,9 +133,9 @@ def save_fit_to_file(S,  filename, sensor_dict = None, dzdt_lags = None,
     if os.path.isfile(filename):
         os.remove(filename)
     with h5py.File(filename,'w') as h5f:
-        h5f.create_group('/data')
-        for key in S['data'].fields:
-            h5f.create_dataset('/data/'+key, data=getattr(S['data'], key))
+        # /data is most of the file: pointCollection writes it compressed
+        # (gzip with shuffle, where pointCollection supports it)
+        S['data'].to_h5(h5f_out=h5f, group='/data')
         h5f.create_group('/meta')
         h5f.create_group('/meta/timing')
         for key in S['timing']:
