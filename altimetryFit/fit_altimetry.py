@@ -1316,6 +1316,19 @@ def read_fine_grid_file(filename):
             os.path.expanduser(fine_grid_args['region_file']))
     return fine_grid_args
 
+def none_or(kind):
+    '''
+    argparse type: 'None' (any case) gives None, other values kind(value)
+
+    argparse keeps an option's last value, so a --X=None after an @file
+    undoes the value the file sets.
+    '''
+    def convert(s):
+        return None if s.strip().lower() == 'none' else kind(s)
+    # argparse names the type in its error messages
+    convert.__name__ = kind.__name__
+    return convert
+
 def parse_inputs(argv):
     # account for a bug in argparse that misinterprets negative agruents
     for i, arg in enumerate(argv):
@@ -1366,7 +1379,7 @@ def parse_inputs(argv):
     parser.add_argument('--DEM_sigma_corr', type=float, default=20, help='tolerance for mean DEM bias, default=20')
     parser.add_argument('--DEM_t_buffer', type=float, default=0.5, help='do not use DEMs unless they are at least this time after the beginning/before the end of the time span')
     parser.add_argument('--read_DEM_shift_estimates', action='store_true', help="read the registration estimates in each DEM's _shift_est.h5 file: skip DEMs whose estimates fail the tests in read_DEM_data.apply_DEM_metadata, and apply the estimated shift and tilt to the others.  By default (since November 2026; before then the files were always read), the _shift_est.h5 files are ignored: rerunning a queue made before then keeps the DEMs that the files rejected, and uses all DEMs unshifted and untilted")
-    parser.add_argument('--bias_nsigma_edit', type=int, default=6, help='edit points whose estimated bias is more than this value times the expected')
+    parser.add_argument('--bias_nsigma_edit', type=none_or(float), default=6, help='edit points whose estimated bias is more than this value times the expected.  None turns bias editing off (a later --bias_nsigma_edit=None undoes the value an @file sets); 0 does not, it edits every bias')
     parser.add_argument('--bias_nsigma_iteration', type=int, default=6, help='apply bias_nsigma_edit after this iteration')
     parser.add_argument('--bm_scale_laser', type=float, default=50, help="blockmedian scale to apply to laser data")
     parser.add_argument('--bm_scale_DEM', type=float, default=200, help='blockmedian scale to apply to DEM data')
@@ -1378,7 +1391,7 @@ def parse_inputs(argv):
     parser.add_argument('--extra_error', type=float)
     parser.add_argument('--DEM_file', type=path, help='DEM file to use with the DEM_tol parameter and in slope error calculations')
     parser.add_argument('--DEM_tol', type=float, help='Tolerance for selecting points relative to the DEM file')
-    parser.add_argument('--DEM_dt_min', type=float, help="if two DEMs are closer to time than this value, data from the one with the larger errors will be deleted")
+    parser.add_argument('--DEM_dt_min', type=none_or(float), help="if two DEMs are closer to time than this value, data from the one with the larger errors will be deleted.  None (the default) keeps the data of overlapping DEMs (a later --DEM_dt_min=None undoes the value an @file sets)")
     parser.add_argument('--DEM_slope_bias_scale', type=str, help='if specified, the bias the surface slope from the DEM times the geolocation error')
     parser.add_argument('--slope_bias_from_z0', type=int, help='estimate a horizontal offset for each bias_ID (a bias that scales the surface slopes, as --DEM_slope_bias_scale does), with the slopes taken from the fit itself: run this many iterations (at least 1, fewer than --max_iterations) without slope biases, compute the slopes of that fit\'s surface (z0 + dz, fine grids, and --reference_DEM_file) at the data, then continue the fit with the slope biases for the rest of --max_iterations, from the first pass\'s edits and iteration count.  Fits that reread data (--matched, --reread_file, error calculations) use the slope fields of the reread data')
     parser.add_argument('--slope_bias_E_geo', type=str, help='with --slope_bias_from_z0: expected horizontal geolocation error (m) for each type of sensor, as type:value pairs, where a type is an altimeter name (e.g. ICESat2), DEM, or other.  Types not given keep their defaults (from altimetryFit.sensors: ICESat2:3.5,DEM:5,other:1)')
